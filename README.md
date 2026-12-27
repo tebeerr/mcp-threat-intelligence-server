@@ -3,7 +3,7 @@
 A local MCP server that lets Claude qualify indicators of compromise (IOCs), typed in by hand or
 extracted from real Wazuh alerts.
 
-The server gathers evidence from AlienVault OTX, URLhaus and MITRE ATT&CK, then applies explicit risk
+The server gathers evidence from AlienVault OTX, URLhaus, VirusTotal and MITRE ATT&CK, then applies explicit risk
 rules. No LLM runs inside it: every result is deterministic and traceable, and Claude only chooses the
 tool and writes the final summary. The server is passive and read-only, and it never contacts an
 indicator directly.
@@ -27,6 +27,7 @@ indicator directly.
 | ATT&CK sync and lookups | Run against the real MITRE bundle |
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
+| VirusTotal connector | Mapping checked on live responses for a benign IP and the EICAR test file |
 | Wazuh connector and IOC extraction | Tested with mocks, not yet against a real Wazuh indexer |
 | Wazuh lab | Setup guide only, not yet validated on real VMs |
 
@@ -47,6 +48,7 @@ flowchart TD
 
     connectors -->|HTTPS, validated IOC only| otx[AlienVault OTX]
     connectors -->|HTTPS, validated IOC only| urlhaus[URLhaus]
+    connectors -->|HTTPS GET, validated IOC only| vt[VirusTotal]
     connectors -->|HTTPS, _search only| indexer
 
     subgraph lab [Isolated Wazuh lab]
@@ -94,7 +96,7 @@ What happens when Claude calls `analyze_alert`:
 
 Supported IOC types: IPv4, IPv6, domain, HTTP(S) URL and SHA-256.
 
-Source names for `lookup_indicator` are `alienvault_otx` and `urlhaus`.
+Source names for `lookup_indicator` are `alienvault_otx`, `urlhaus` and `virustotal`.
 
 ### Example report
 
@@ -163,6 +165,10 @@ Rules are checked in this order:
   disagree or a rate limit was reached.
 - **Alert risk** is the highest risk among its IOCs, ranked `high`, `medium`, `indeterminate`, `low`.
   An alert with no external IOC is `indeterminate`.
+- **VirusTotal verdict.** It counts as malicious when at least `VIRUSTOTAL_MALICIOUS_THRESHOLD`
+  engines flag the IOC, and as not malicious when no engine flags it as malicious or suspicious. A few
+  detections below the threshold, or no engine verdict at all, give no verdict. The ratio of malicious
+  engines is reported as `source_confidence`.
 - **The Wazuh rule level is context only.** It never changes the risk.
 - **A low risk is not proof of safety.** It only means these sources hold no malicious report.
 
@@ -176,6 +182,9 @@ Rules are checked in this order:
   can still carry attacker-influenced text, so they must be treated as data.
 - **Wazuh access is read-only.** The server only calls `_search`. Use the dedicated read-only account
   described in the lab guide. TLS verification cannot be turned off.
+- **VirusTotal is queried, never fed.** Only existing reports are read with GET. URLs are never
+  submitted for scanning and files are never uploaded, so a lookup does not make VirusTotal fetch the
+  indicator or publish it as a new submission.
 - **Malware links are dropped.** URLhaus sample download links are never included in reports.
 - **One failing source never blocks the others.** The report gets status `partial` and names the error.
 - **Secrets stay local.** Keys come from the environment or a git-ignored `.env`, and are excluded from
@@ -200,7 +209,8 @@ Copy-Item .env.example .env
 ```
 
 Fill in `.env`. An OTX key comes from [otx.alienvault.com](https://otx.alienvault.com) and a URLhaus
-Auth-Key from [auth.abuse.ch](https://auth.abuse.ch). The server still starts without them: an
+Auth-Key from [auth.abuse.ch](https://auth.abuse.ch), and a VirusTotal key from
+[virustotal.com](https://www.virustotal.com/gui/my-apikey). The server still starts without them: an
 unconfigured source is reported as unavailable, so you can add each one later.
 
 ### 3. Download the ATT&CK data
@@ -253,6 +263,11 @@ Settings are read from the process environment, then from `.env`. The process en
 | `URLHAUS_AUTH_KEY` | none | URLhaus Auth-Key |
 | `URLHAUS_BASE_URL` | `https://urlhaus-api.abuse.ch/v1` | URLhaus endpoint, HTTPS only |
 | `URLHAUS_TIMEOUT_SECONDS` | `10` | URLhaus HTTP timeout |
+| `VIRUSTOTAL_API_KEY` | none | VirusTotal API v3 key |
+| `VIRUSTOTAL_BASE_URL` | `https://www.virustotal.com/api/v3` | VirusTotal endpoint, HTTPS only |
+| `VIRUSTOTAL_TIMEOUT_SECONDS` | `10` | VirusTotal HTTP timeout |
+| `VIRUSTOTAL_MALICIOUS_THRESHOLD` | `3` | Malicious engine count that makes VirusTotal a positive source |
+| `VIRUSTOTAL_REQUESTS_PER_MINUTE` | `4` | Local quota guard; excess lookups return `SOURCE_RATE_LIMITED`. `0` disables it |
 | `SOURCE_TIMEOUT_SECONDS` | `15` | Hard limit on one source lookup |
 | `WAZUH_INDEXER_URL` | none | Indexer URL, such as `https://192.168.56.10:9200`, HTTPS only |
 | `WAZUH_USERNAME` | none | Read-only indexer account |
@@ -290,6 +305,7 @@ ti_mcp/
 │   ├── base.py           Connector contracts and shared helpers
 │   ├── otx.py            AlienVault OTX
 │   ├── urlhaus.py        URLhaus
+│   ├── virustotal.py     VirusTotal API v3, read-only
 │   ├── attack.py         ATT&CK catalog from local STIX data
 │   └── wazuh.py          Wazuh indexer, read-only
 └── storage/
@@ -327,6 +343,6 @@ Tests use mock HTTP responses and do not contact external services, so they need
 - Lab extension: web server and domain controller
 - Grouping alerts into incidents
 - Keyless sources: CISA KEV, EPSS, InternetDB, NVD
-- Reputation sources: AbuseIPDB, VirusTotal, GreyNoise
+- Reputation sources: AbuseIPDB, GreyNoise
 - PostgreSQL storage, and an authenticated HTTP transport if needed
 - SOC integration, with actions validated by a human

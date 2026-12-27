@@ -53,6 +53,13 @@ def _non_negative_int(name: str, default: int) -> int:
     return value
 
 
+def _positive_int(name: str, default: int) -> int:
+    value = _non_negative_int(name, default)
+    if value == 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def _https_url(name: str, default: str | None = None) -> str | None:
     value = (os.getenv(name, "").strip() or default or "").rstrip("/")
     if not value:
@@ -74,6 +81,13 @@ class Settings:
     urlhaus_auth_key: str | None = field(default=None, repr=False)
     urlhaus_base_url: str = "https://urlhaus-api.abuse.ch/v1"
     urlhaus_timeout_seconds: float = 10.0
+    virustotal_api_key: str | None = field(default=None, repr=False)
+    virustotal_base_url: str = "https://www.virustotal.com/api/v3"
+    virustotal_timeout_seconds: float = 10.0
+    # Engines that must flag an IOC as malicious before VirusTotal counts as a positive source.
+    virustotal_malicious_threshold: int = 3
+    # Client-side quota guard; the public API allows 4 requests per minute. 0 disables it.
+    virustotal_requests_per_minute: int = 4
     source_timeout_seconds: float = 15.0
     max_indicator_length: int = 2048
     max_alert_indicators: int = 10
@@ -98,6 +112,17 @@ class Settings:
             urlhaus_base_url=_https_url("URLHAUS_BASE_URL", cls.urlhaus_base_url),
             urlhaus_timeout_seconds=_positive_float(
                 "URLHAUS_TIMEOUT_SECONDS", cls.urlhaus_timeout_seconds
+            ),
+            virustotal_api_key=_secret("VIRUSTOTAL_API_KEY"),
+            virustotal_base_url=_https_url("VIRUSTOTAL_BASE_URL", cls.virustotal_base_url),
+            virustotal_timeout_seconds=_positive_float(
+                "VIRUSTOTAL_TIMEOUT_SECONDS", cls.virustotal_timeout_seconds
+            ),
+            virustotal_malicious_threshold=_positive_int(
+                "VIRUSTOTAL_MALICIOUS_THRESHOLD", cls.virustotal_malicious_threshold
+            ),
+            virustotal_requests_per_minute=_non_negative_int(
+                "VIRUSTOTAL_REQUESTS_PER_MINUTE", cls.virustotal_requests_per_minute
             ),
             source_timeout_seconds=_positive_float(
                 "SOURCE_TIMEOUT_SECONDS", cls.source_timeout_seconds

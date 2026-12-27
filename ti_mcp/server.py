@@ -11,6 +11,7 @@ from ti_mcp.connectors.attack import AttackCatalog
 from ti_mcp.connectors.base import TechniqueCatalog, ThreatIntelConnector
 from ti_mcp.connectors.otx import OTXConnector
 from ti_mcp.connectors.urlhaus import URLhausConnector
+from ti_mcp.connectors.virustotal import VirusTotalConnector
 from ti_mcp.connectors.wazuh import WazuhIndexerConnector
 from ti_mcp.domain.alerts import AlertAnalysisService
 from ti_mcp.domain.analysis import AnalysisService
@@ -110,7 +111,11 @@ def create_server(
 
 
 def build_connectors(settings: Settings) -> list[ThreatIntelConnector]:
-    connectors: list[ThreatIntelConnector] = [OTXConnector(settings), URLhausConnector(settings)]
+    connectors: list[ThreatIntelConnector] = [
+        OTXConnector(settings),
+        URLhausConnector(settings),
+        VirusTotalConnector(settings),
+    ]
     if settings.cache_ttl_seconds == 0:
         return connectors
     cache = SQLiteCache(settings.cache_path, settings.cache_ttl_seconds)
