@@ -28,7 +28,7 @@ indicator directly.
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
 | VirusTotal connector | Mapping checked on live responses for a benign IP and the EICAR test file |
-| InternetDB and Tor exit list | Tested with mocks based on public documentation, not yet on live responses |
+| InternetDB and Tor exit list | Mapping checked on live responses |
 | Wazuh connector and IOC extraction | Tested with mocks. The sighting, grouping and triage queries also ran on OpenSearch 2.19 with the Wazuh 4.9 template and sample alerts, not yet against a real Wazuh indexer |
 | Wazuh lab | Setup guide only, not yet validated on real VMs |
 
