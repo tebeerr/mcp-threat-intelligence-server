@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
-import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
+import pytest
 
 from ti_mcp.domain.analysis import AnalysisService
 from ti_mcp.domain.models import Indicator, SourceResult, SourceStatus
@@ -34,6 +34,10 @@ async def test_mcp_tool_is_discoverable_and_returns_structured_report():
         "get_attack_technique",
         "list_wazuh_alerts",
         "analyze_alert",
+        "get_attack_software",
+        "find_ioc_sightings",
+        "group_alerts",
+        "triage_alerts",
     }
     assert result.isError is False
     report = result.structuredContent["result"]

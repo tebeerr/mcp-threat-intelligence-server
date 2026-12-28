@@ -3,18 +3,18 @@ import json
 import httpx
 import pytest
 
-from ti_mcp.config import Settings
+from ti_mcp.config import WazuhSettings
 from ti_mcp.connectors.wazuh import WazuhIndexerConnector
 from ti_mcp.domain.errors import ServiceError
 
 
 def settings(**overrides):
     values = {
-        "wazuh_indexer_url": "https://indexer.lab:9200",
-        "wazuh_username": "ti_reader",
-        "wazuh_password": "s3cret-value",
+        "indexer_url": "https://indexer.lab:9200",
+        "username": "ti_reader",
+        "password": "s3cret-value",
     }
-    return Settings(**{**values, **overrides})
+    return WazuhSettings(**{**values, **overrides})
 
 
 def connector(handler, **overrides):
@@ -61,7 +61,7 @@ async def test_get_alert_and_not_found():
 async def test_unconfigured_connector_makes_no_request():
     with pytest.raises(ServiceError) as error:
         await connector(
-            lambda request: pytest.fail("unexpected request"), wazuh_password=None
+            lambda request: pytest.fail("unexpected request"), password=None
         ).get_alert("1.1")
 
     assert error.value.code == "SOURCE_UNAVAILABLE"

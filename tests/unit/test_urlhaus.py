@@ -3,13 +3,13 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-from ti_mcp.config import Settings
+from ti_mcp.config import URLhausSettings
 from ti_mcp.connectors.urlhaus import URLhausConnector
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceStatus
 
 
 def settings(key="test-key"):
-    return Settings(urlhaus_auth_key=key, urlhaus_base_url="https://urlhaus.example/v1")
+    return URLhausSettings(auth_key=key, base_url="https://urlhaus.example/v1")
 
 
 async def lookup(indicator, handler, key="test-key"):
@@ -85,14 +85,14 @@ async def test_payload_lookup_never_exposes_the_sample_download_link():
 
 
 @pytest.mark.asyncio
-async def test_no_results_is_a_clean_negative():
+async def test_no_results_is_not_a_verdict():
     result = await lookup(
         Indicator(type=IndicatorType.IPV4, value="203.0.113.10"),
         lambda request: httpx.Response(200, json={"query_status": "no_results"}),
     )
 
     assert result.status == SourceStatus.OK
-    assert result.is_malicious is False
+    assert result.is_malicious is None
 
 
 @pytest.mark.asyncio
@@ -122,7 +122,7 @@ async def test_missing_key_does_not_make_a_request():
     ("response", "expected"),
     [
         (httpx.Response(429), ErrorCode.SOURCE_RATE_LIMITED),
-        (httpx.Response(401, json={"error": "Unauthorized"}), ErrorCode.SOURCE_UNAVAILABLE),
+        (httpx.Response(401, json={"error": "Unauthorized"}), ErrorCode.SOURCE_AUTH_FAILED),
         (httpx.Response(200, json={"query_status": "invalid_host"}), ErrorCode.SOURCE_UNAVAILABLE),
         (httpx.Response(200, text="not json"), ErrorCode.SOURCE_UNAVAILABLE),
     ],

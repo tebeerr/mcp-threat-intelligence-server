@@ -23,12 +23,13 @@ indicator directly.
 
 | Component | Status |
 | --- | --- |
-| MCP server and the 5 tools | Run over stdio |
+| MCP server and the 9 tools | Run over stdio |
 | ATT&CK sync and lookups | Run against the real MITRE bundle |
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
 | VirusTotal connector | Mapping checked on live responses for a benign IP and the EICAR test file |
-| Wazuh connector and IOC extraction | Tested with mocks, not yet against a real Wazuh indexer |
+| InternetDB and Tor exit list | Mapping checked on live responses |
+| Wazuh connector and IOC extraction | Tested with mocks. The sighting, grouping and triage queries also ran on OpenSearch 2.19 with the Wazuh 4.9 template and sample alerts, not yet against a real Wazuh indexer |
 | Wazuh lab | Setup guide only, not yet validated on real VMs |
 
 ## Architecture
@@ -39,7 +40,7 @@ flowchart TD
     claude <-->|MCP over stdio| protocol
 
     subgraph server [ti-mcp: local Python process]
-        protocol[Protocol layer<br/>server.py: 5 tools, structured errors]
+        protocol[Protocol layer<br/>server.py: 9 tools, structured errors]
         protocol --> domain[Domain layer<br/>validation, extraction, orchestration,<br/>correlation, risk, report]
         domain --> connectors[Connectors]
         connectors --> cache[(SQLite cache)]
@@ -49,6 +50,8 @@ flowchart TD
     connectors -->|HTTPS, validated IOC only| otx[AlienVault OTX]
     connectors -->|HTTPS, validated IOC only| urlhaus[URLhaus]
     connectors -->|HTTPS GET, validated IOC only| vt[VirusTotal]
+    connectors -->|HTTPS GET, validated IPv4 only| idb[Shodan InternetDB]
+    connectors -->|HTTPS, list download, no IOC sent| tor[Tor exit list]
     connectors -->|HTTPS, _search only| indexer
 
     subgraph lab [Isolated Wazuh lab]
@@ -74,7 +77,7 @@ What happens when Claude calls `analyze_alert`:
 
 1. **Read:** fetch the alert from the Wazuh indexer with a read-only search.
 2. **Extract:** collect candidate IOCs from known alert fields, then search the raw log text for URLs,
-   IPv4 addresses and SHA-256 hashes.
+   IPv4 addresses and SHA-256 hashes. URL query strings and fragments are removed.
 3. **Validate:** type each candidate and discard internal or malformed values, recording the field and
    the reason.
 4. **Enrich:** query every source in parallel, using the cache when possible, with a time limit per
@@ -91,12 +94,48 @@ What happens when Claude calls `analyze_alert`:
 | `analyze_indicator` | `value` | Full report for one IOC: sources, correlation, risk, uncertainty |
 | `lookup_indicator` | `value`, `sources` (optional) | Per-source facts only, with no risk judgement |
 | `get_attack_technique` | `technique_id` | ATT&CK technique from the local STIX data, such as `T1059.001` |
+| `get_attack_software` | `name` | ATT&CK malware or tool by name, alias or id, such as `Emotet`, with its known techniques |
 | `list_wazuh_alerts` | `limit` (1-100, default 20), `min_level` (0-16, default 3), `since_hours` (1-720, default 24) | Recent alerts, newest first, without raw logs |
-| `analyze_alert` | `alert_id` | IOCs of one alert, enriched, with ATT&CK techniques and overall risk |
+| `analyze_alert` | `alert_id` | IOCs of one alert, enriched, with ATT&CK techniques, malware families and overall risk |
+| `find_ioc_sightings` | `value`, `since_hours` (1-720, default 168) | Wazuh alerts that contain an IOC, counted per agent |
+| `group_alerts` | `since_hours` (1-720, default 24), `window_minutes` (1-1440, default 60), `min_level` (0-16, default 3) | Recent alerts grouped into incidents |
+| `triage_alerts` | `since_hours` (1-720, default 24), `top_n` (1-10, default 5), `min_level` (0-16, default 7) | The most severe recent alerts, analyzed and ranked by risk |
 
 Supported IOC types: IPv4, IPv6, domain, HTTP(S) URL and SHA-256.
 
-Source names for `lookup_indicator` are `alienvault_otx`, `urlhaus` and `virustotal`.
+Source names for `lookup_indicator` are `alienvault_otx`, `urlhaus` and `virustotal`, plus
+`shodan_internetdb` and `tor_exit_list` for IP addresses.
+
+### IP context
+
+Reports on an IP address have a `context` list, from two sources that need no key:
+
+- **`shodan_internetdb`:** open ports, hostnames and possible CVEs, from Shodan's weekly scan data. CVEs
+  can be inferred from software versions, so they are not proof of a vulnerability. IPv4 only.
+- **`tor_exit_list`:** whether the address is a current Tor exit. The whole list is downloaded, so the
+  address is not sent to the Tor Project.
+
+Context is never a verdict. It stays out of the correlation, the risk, the uncertainty and the `status` of
+`analyze_indicator`, even when a context source fails.
+
+InternetDB is free for non-commercial use. Set `INTERNETDB_ENABLED=false` if that does not fit yours.
+
+### Correlation across alerts
+
+- **Sightings.** An alert counts when its extracted IOCs include exactly the searched value. A domain is
+  found in dedicated fields only, not in raw logs or inside URLs.
+- **Incidents.** Two alerts are linked when they are at most `window_minutes` apart and share an external
+  IOC, or the same agent and ATT&CK technique. The same agent alone does not link alerts. A shared
+  harmless IOC, such as a public DNS server, does.
+- **Triage.** The `top_n` alerts are chosen by Wazuh level, then date. They are ranked by risk, then lower
+  uncertainty, then Wazuh level.
+- **Malware families.** In `analyze_alert`, a tag from a source that reported a detection is matched to
+  ATT&CK malware by exact name or alias. The report shows which of its known techniques are also in the
+  alert. Tags under 4 characters are ignored, because `ps1` is also a malware name. This never changes
+  the risk.
+
+`find_ioc_sightings` and `group_alerts` query only the Wazuh indexer. They read the newest 500 alerts and
+set `truncated: true` when there can be more.
 
 ### Example report
 
@@ -130,7 +169,7 @@ Shortened output of `analyze_indicator`:
     "explanation": "Exactly one source reports the indicator as malicious"
   },
   "uncertainty": { "level": "elevated", "reasons": ["1 source(s) unavailable"] },
-  "limits": ["Passive threat-intelligence lookup only", "No direct contact with the indicator"]
+  "limits": ["Passive threat-intelligence lookup only", "No direct contact with the indicator", "..."]
 }
 ```
 
@@ -144,10 +183,12 @@ Messages never include provider responses or exception text.
 | `INVALID_INPUT` | Malformed value, or an internal value that may not leave the machine |
 | `UNSUPPORTED_TYPE` | Recognized but unsupported indicator, such as a CVE |
 | `SOURCE_TIMEOUT` | A source did not answer in time |
-| `SOURCE_RATE_LIMITED` | A source is rate limiting requests |
-| `SOURCE_UNAVAILABLE` | A source failed or is not configured |
+| `SOURCE_RATE_LIMITED` | A source is rate limiting requests; `retry_after_seconds` says when to try again, if known |
+| `SOURCE_AUTH_FAILED` | A source rejected the API key |
+| `SOURCE_UNAVAILABLE` | A source failed, or Wazuh or ATT&CK is not configured |
 | `ALERT_NOT_FOUND` | No Wazuh alert has this id |
 | `TECHNIQUE_NOT_FOUND` | No ATT&CK technique has this id |
+| `SOFTWARE_NOT_FOUND` | No ATT&CK malware or tool has this name, alias or id |
 | `INTERNAL_ERROR` | Unexpected failure, with details only in the server logs |
 
 ## Risk model
@@ -158,16 +199,19 @@ Rules are checked in this order:
 | --- | --- | --- |
 | R1 | Two or more sources report the IOC as malicious | `high` |
 | R2 | Exactly one source reports it as malicious | `medium` |
-| R4 | No malicious report, but a source failed or gave no verdict | `indeterminate` |
-| R3 | All sources answered and none reports it as malicious | `low` |
+| R4 | No malicious report, but a source failed, reported weak detections, or no source gave a verdict | `indeterminate` |
+| R3 | All sources answered, none reports it as malicious and at least one examined it and found it clean | `low` |
 
 - **Uncertainty is separate from risk.** It becomes `elevated` when a source is unavailable, sources
   disagree or a rate limit was reached.
 - **Alert risk** is the highest risk among its IOCs, ranked `high`, `medium`, `indeterminate`, `low`.
-  An alert with no external IOC is `indeterminate`.
+  An alert with no external IOC is `indeterminate`, and so is a `low` alert with IOCs over the limit.
+- **Unknown is not clean.** A source that holds no record of an IOC gives no verdict
+  (`is_malicious: null`). Only VirusTotal engines that find nothing, or an OTX whitelist entry, count as
+  a clean verdict.
 - **VirusTotal verdict.** It counts as malicious when at least `VIRUSTOTAL_MALICIOUS_THRESHOLD`
   engines flag the IOC, and as not malicious when no engine flags it as malicious or suspicious. A few
-  detections below the threshold, or no engine verdict at all, give no verdict. The ratio of malicious
+  detections below the threshold give no verdict and set `suspicious: true`. The ratio of malicious
   engines is reported as `source_confidence`.
 - **The Wazuh rule level is context only.** It never changes the risk.
 - **A low risk is not proof of safety.** It only means these sources hold no malicious report.
@@ -176,7 +220,11 @@ Rules are checked in this order:
 
 - **Only validated public IOCs leave the machine.** Private, loopback and link-local addresses, plus
   names such as `.local`, `.internal` and `.lan`, are rejected before any external call. Agent and
-  manager fields of an alert are never read for IOCs.
+  manager fields of an alert are never read for IOCs. List your own domains in `INTERNAL_DOMAINS`: a
+  name such as `dc01.mycompany.com` cannot be recognized as internal otherwise.
+- **URL query strings stay local.** They can hold tokens and e-mail addresses, so they are removed from
+  URLs found in alerts. A URL typed by hand is sent as typed.
+- **Third-party tags are bounded.** Each source keeps at most 25 tags of 100 characters.
 - **Raw logs do not reach the LLM.** Alert text can be attacker-controlled, so it is only searched for
   IOCs. Tools return validated IOCs and a fixed set of sanitized fields. Rule descriptions and IOC values
   can still carry attacker-influenced text, so they must be treated as data.
@@ -211,7 +259,8 @@ Copy-Item .env.example .env
 Fill in `.env`. An OTX key comes from [otx.alienvault.com](https://otx.alienvault.com) and a URLhaus
 Auth-Key from [auth.abuse.ch](https://auth.abuse.ch), and a VirusTotal key from
 [virustotal.com](https://www.virustotal.com/gui/my-apikey). The server still starts without them: an
-unconfigured source is reported as unavailable, so you can add each one later.
+unconfigured source is not queried and is named in the `limits` of each report, so you can add each one
+later.
 
 ### 3. Download the ATT&CK data
 
@@ -220,7 +269,7 @@ ti-mcp-sync-attack
 ```
 
 This downloads about 50 MB from MITRE, and only replaces the existing file once the new one is proven
-valid. Run it again to update.
+valid. Run it again to update: a running server picks up the new file.
 
 ### 4. Connect Claude Desktop
 
@@ -250,6 +299,9 @@ IOC analysis works without it.
 - *Analyze the domain threat.example.*
 - *List the Wazuh alerts of the last 24 hours at level 7 or above, then analyze the most severe one.*
 - *What is ATT&CK technique T1059.001?*
+- *Which machines have seen 198.51.100.23 this week?*
+- *Group the alerts of the last 24 hours into incidents.*
+- *Triage today's 5 most severe alerts.*
 
 ## Configuration
 
@@ -268,6 +320,13 @@ Settings are read from the process environment, then from `.env`. The process en
 | `VIRUSTOTAL_TIMEOUT_SECONDS` | `10` | VirusTotal HTTP timeout |
 | `VIRUSTOTAL_MALICIOUS_THRESHOLD` | `3` | Malicious engine count that makes VirusTotal a positive source |
 | `VIRUSTOTAL_REQUESTS_PER_MINUTE` | `4` | Local quota guard; excess lookups return `SOURCE_RATE_LIMITED`. `0` disables it |
+| `INTERNETDB_ENABLED` | `true` | Look up IPv4 addresses in Shodan InternetDB |
+| `INTERNETDB_BASE_URL` | `https://internetdb.shodan.io` | InternetDB endpoint, HTTPS only |
+| `INTERNETDB_TIMEOUT_SECONDS` | `10` | InternetDB HTTP timeout |
+| `TOR_EXIT_LIST_ENABLED` | `true` | Check IP addresses against the Tor exit list |
+| `TOR_EXIT_LIST_URL` | `https://check.torproject.org/torbulkexitlist` | Exit list, HTTPS only |
+| `TOR_EXIT_LIST_TIMEOUT_SECONDS` | `10` | Exit list HTTP timeout |
+| `TOR_EXIT_LIST_TTL_SECONDS` | `3600` | How long one download of the list is used |
 | `SOURCE_TIMEOUT_SECONDS` | `15` | Hard limit on one source lookup |
 | `WAZUH_INDEXER_URL` | none | Indexer URL, such as `https://192.168.56.10:9200`, HTTPS only |
 | `WAZUH_USERNAME` | none | Read-only indexer account |
@@ -275,7 +334,8 @@ Settings are read from the process environment, then from `.env`. The process en
 | `WAZUH_CA_BUNDLE` | system CAs | Path to the indexer's root CA |
 | `WAZUH_ALERT_INDEX` | `wazuh-alerts-*` | Alert index pattern |
 | `WAZUH_TIMEOUT_SECONDS` | `10` | Indexer HTTP timeout |
-| `MAX_ALERT_INDICATORS` | `10` | Most IOCs looked up per alert; the excess is reported as `not_analyzed` |
+| `INTERNAL_DOMAINS` | none | Comma-separated domains that are never sent out, subdomains included |
+| `MAX_ALERT_INDICATORS` | `10` | Most IOCs looked up per alert, at least 1; the excess is reported as `not_analyzed` |
 | `TI_MCP_DATA_DIR` | `~/.ti-mcp` | Folder for the cache and ATT&CK bundle |
 | `CACHE_DB_PATH` | `<data dir>/cache.sqlite3` | Cache database path |
 | `CACHE_TTL_SECONDS` | `3600` | Cache lifetime; `0` disables the cache |
@@ -284,6 +344,10 @@ Settings are read from the process environment, then from `.env`. The process en
 
 Only successful answers are cached. A cached result keeps its original `retrieved_at` date and is marked
 `from_cache: true`.
+
+The free VirusTotal quota is 4 lookups per minute, less than the 10 IOCs one alert can hold. When it runs
+out, the report summary says when to call again. Repeating the call completes the missing lookups, because
+the first answers are cached.
 
 ## Project structure
 
@@ -295,17 +359,24 @@ ti_mcp/
 ├── domain/
 │   ├── models.py         Input and report models
 │   ├── errors.py         Sanitized service errors
+│   ├── ports.py          Interfaces that connectors and storage implement
+│   ├── timestamps.py     Provider timestamp parsing
 │   ├── validation.py     IOC typing and rejection of internal values
 │   ├── extraction.py     IOC extraction from Wazuh alerts
 │   ├── analysis.py       Parallel source lookups and per-IOC reports
-│   ├── alerts.py         Alert listing and alert-level analysis
+│   ├── alerts.py         Alert listing, alert-level analysis and triage
+│   ├── hunting.py        IOC sightings and alert grouping
+│   ├── incidents.py      Rules that link alerts into incidents
 │   ├── correlation.py    Normalization, deduplication, conflict detection
 │   └── risk.py           Rules R1 to R4 and uncertainty
 ├── connectors/
-│   ├── base.py           Connector contracts and shared helpers
+│   ├── base.py           Shared error result helper
+│   ├── http.py           Shared HTTP requests and error mapping
 │   ├── otx.py            AlienVault OTX
 │   ├── urlhaus.py        URLhaus
 │   ├── virustotal.py     VirusTotal API v3, read-only
+│   ├── internetdb.py     Shodan InternetDB, IP context
+│   ├── tor.py            Tor exit list, IP context
 │   ├── attack.py         ATT&CK catalog from local STIX data
 │   └── wazuh.py          Wazuh indexer, read-only
 └── storage/
@@ -323,9 +394,11 @@ docs/
 ### Adding a threat-intelligence source
 
 1. Create a connector in `ti_mcp/connectors/` with a `name` and an async
-   `lookup(indicator) -> SourceResult`, as defined by `ThreatIntelConnector` in `connectors/base.py`.
-2. Return errors as a `SourceResult` with an `ErrorCode`, without provider details.
-3. Add it to `build_connectors` in `ti_mcp/server.py`. Caching, time limits, correlation and risk rules
+   `lookup(indicator) -> SourceResult`, as defined by `ThreatIntelConnector` in `domain/ports.py`.
+   Use `request_json` from `connectors/http.py` for the HTTP call.
+2. Add its settings class to `ti_mcp/config.py`. The connector receives only that section.
+3. Return errors as a `SourceResult` with an `ErrorCode`, without provider details.
+4. Add it to `build_connectors` in `ti_mcp/server.py`. Caching, time limits, correlation and risk rules
    then apply automatically.
 
 ## Tests
@@ -336,13 +409,27 @@ python -m pytest
 
 Tests use mock HTTP responses and do not contact external services, so they need no keys or lab.
 
+CI runs the tests on Linux and Windows with the versions pinned in `uv.lock`, plus these checks:
+
+```powershell
+ruff check .
+mypy
+pip-audit --skip-editable
+```
+
+After changing a dependency in `pyproject.toml`, run `uv lock`.
+
 ## Roadmap
 
 - Validate the connectors against a real Wazuh lab and a real URLhaus key
 - MD5 and SHA-1 indicators
 - Lab extension: web server and domain controller
-- Grouping alerts into incidents
-- Keyless sources: CISA KEV, EPSS, InternetDB, NVD
-- Reputation sources: AbuseIPDB, GreyNoise
+- Local history of past verdicts, to answer "is this new here?"
+- Domain age, network owner and country as context
+- Explainable 0-100 score and rules R5 to R7
+- Analyst feedback: false positives and allowlist, confirmed by a human
+- Keyless vulnerability sources: CISA KEV, EPSS, NVD
+- Sources that need a key: ThreatFox, MalwareBazaar, AbuseIPDB, GreyNoise, and VirusTotal pivoting
+- Export to STIX 2.1, MISP or TheHive, approved by a human
 - PostgreSQL storage, and an authenticated HTTP transport if needed
 - SOC integration, with actions validated by a human

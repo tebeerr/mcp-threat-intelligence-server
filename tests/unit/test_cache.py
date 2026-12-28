@@ -89,7 +89,9 @@ async def test_corrupt_database_degrades_to_live_lookup(tmp_path):
 
 def test_sql_metacharacters_are_stored_as_data(tmp_path):
     cache = SQLiteCache(tmp_path / "c.sqlite3", 60)
-    indicator = Indicator(type=IndicatorType.URL, value="https://a.example/';DROP TABLE source_cache;--")
+    indicator = Indicator(
+        type=IndicatorType.URL, value="https://a.example/';DROP TABLE source_cache;--"
+    )
     result = SourceResult(name="stub", status=SourceStatus.OK, retrieved_at=RETRIEVED)
 
     cache.put("stub", indicator, result)

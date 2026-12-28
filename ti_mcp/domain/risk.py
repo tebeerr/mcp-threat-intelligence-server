@@ -1,6 +1,14 @@
 """Explainable deterministic risk rules R1-R4."""
 
-from ti_mcp.domain.models import Correlation, ErrorCode, Risk, RiskLevel, SourceResult, SourceStatus, Uncertainty
+from ti_mcp.domain.models import (
+    Correlation,
+    ErrorCode,
+    Risk,
+    RiskLevel,
+    SourceResult,
+    SourceStatus,
+    Uncertainty,
+)
 
 
 def assess_risk(
@@ -19,6 +27,9 @@ def assess_risk(
     has_negative_verdict = any(
         result.status == SourceStatus.OK and result.is_malicious is False for result in results
     )
+    suspicious = [result.name for result in results if result.suspicious]
+    if suspicious:
+        reasons.append(f"Weak detections from {', '.join(suspicious)}")
     if agreeing >= 2:
         risk = Risk(
             level=RiskLevel.HIGH,
@@ -31,13 +42,13 @@ def assess_risk(
             rule="R2",
             explanation="Exactly one source reports the indicator as malicious",
         )
-    elif errors or not has_negative_verdict:
+    elif errors or suspicious or not has_negative_verdict:
         risk = Risk(
             level=RiskLevel.INDETERMINATE,
             rule="R4",
             explanation="No malicious report, and not every source could give a verdict",
         )
-        if not errors:
+        if not errors and not has_negative_verdict and not suspicious:
             reasons.append("No source returned usable data")
     else:
         risk = Risk(

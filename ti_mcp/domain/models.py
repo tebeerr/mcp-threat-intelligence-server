@@ -3,7 +3,7 @@
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class IndicatorType(StrEnum):
@@ -25,8 +25,10 @@ class ErrorCode(StrEnum):
     SOURCE_TIMEOUT = "SOURCE_TIMEOUT"
     SOURCE_RATE_LIMITED = "SOURCE_RATE_LIMITED"
     SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
+    SOURCE_AUTH_FAILED = "SOURCE_AUTH_FAILED"
     ALERT_NOT_FOUND = "ALERT_NOT_FOUND"
     TECHNIQUE_NOT_FOUND = "TECHNIQUE_NOT_FOUND"
+    SOFTWARE_NOT_FOUND = "SOFTWARE_NOT_FOUND"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
@@ -44,6 +46,17 @@ class Indicator(BaseModel):
     value: str = Field(min_length=1, max_length=2048)
 
 
+class HostFacts(BaseModel):
+    """Context about an IP address. None of it is a malicious verdict."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tor_exit: bool | None = None
+    open_ports: list[int] = Field(default_factory=list)
+    vulnerabilities: list[str] = Field(default_factory=list)
+    hostnames: list[str] = Field(default_factory=list)
+
+
 class SourceResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -56,9 +69,19 @@ class SourceResult(BaseModel):
     source_confidence: float | None = None
     tags: list[str] = Field(default_factory=list)
     is_malicious: bool | None = None
+    suspicious: bool = False
     error_code: ErrorCode | None = None
+    retry_after_seconds: int | None = Field(default=None, ge=0)
     note: str | None = None
+    facts: HostFacts | None = None
     from_cache: bool = False
+
+    @field_validator("tags")
+    @classmethod
+    def _bound_tags(cls, tags: list[str]) -> list[str]:
+        """Tags are third-party text: bound them for every source, in one place."""
+        cleaned = ("".join(c for c in tag if c.isprintable())[:100] for tag in tags[:25])
+        return [tag for tag in cleaned if tag.strip()]
 
 
 class Correlation(BaseModel):
@@ -89,6 +112,8 @@ class Report(BaseModel):
     status: str
     indicator: Indicator
     sources: list[SourceResult]
+    # Context entries never take part in the correlation or the risk rules.
+    context: list[SourceResult] = Field(default_factory=list)
     correlation: Correlation
     risk: Risk
     uncertainty: Uncertainty
@@ -104,6 +129,7 @@ class LookupResult(BaseModel):
     status: str
     indicator: Indicator
     sources: list[SourceResult]
+    context: list[SourceResult] = Field(default_factory=list)
     limits: list[str]
 
 
@@ -118,6 +144,31 @@ class AttackTechnique(BaseModel):
     url: str | None = None
     deprecated: bool = False
     revoked: bool = False
+    source: str = "mitre_attack_stix"
+    data_modified: datetime | None = None
+    retrieved_at: datetime
+
+
+class TechniqueRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+
+
+class AttackSoftware(BaseModel):
+    """ATT&CK malware or tool, with the techniques MITRE has seen it use."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    type: str
+    aliases: list[str] = Field(default_factory=list)
+    description: str
+    platforms: list[str] = Field(default_factory=list)
+    techniques: list[TechniqueRef] = Field(default_factory=list)
+    url: str | None = None
     source: str = "mitre_attack_stix"
     data_modified: datetime | None = None
     retrieved_at: datetime
@@ -171,6 +222,18 @@ class AlertIndicatorReport(BaseModel):
     report: Report
 
 
+class FamilyMatch(BaseModel):
+    """A source tag that names ATT&CK malware, compared with the alert's own techniques."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tag: str
+    software_id: str
+    software_name: str
+    known_techniques: int = Field(ge=0)
+    techniques_also_in_alert: list[str]
+
+
 class AlertReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -181,7 +244,98 @@ class AlertReport(BaseModel):
     not_analyzed: int = Field(ge=0)
     techniques: list[AttackTechnique]
     unresolved_techniques: list[str]
+    malware_families: list[FamilyMatch] = Field(default_factory=list)
     risk: Risk
+    summary: str
+    limits: list[str]
+
+
+class Sighting(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fields: list[str]
+    alert: AlertSummary
+
+
+class AgentSightings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str | None = None
+    agent_name: str | None = None
+    alert_count: int = Field(ge=1)
+
+
+class SightingReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    indicator: Indicator
+    since_hours: int
+    retrieved_at: datetime
+    alert_count: int = Field(ge=0)
+    truncated: bool
+    first_seen: datetime | None = None
+    last_seen: datetime | None = None
+    agents: list[AgentSightings]
+    sightings: list[Sighting]
+    summary: str
+    limits: list[str]
+
+
+class Incident(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    alert_count: int = Field(ge=2)
+    first_seen: datetime
+    last_seen: datetime
+    max_rule_level: int
+    agents: list[str]
+    techniques: list[str]
+    shared_indicators: list[str]
+    shared_agent_techniques: list[str]
+    alert_ids: list[str]
+
+
+class IncidentList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    since_hours: int
+    window_minutes: int
+    retrieved_at: datetime
+    alerts_examined: int = Field(ge=0)
+    truncated: bool
+    ungrouped_alerts: int = Field(ge=0)
+    incident_count: int = Field(ge=0)
+    incidents: list[Incident]
+    limits: list[str]
+
+
+class TriageIndicator(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    indicator: Indicator
+    risk: RiskLevel
+    rule: str
+
+
+class TriageItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rank: int = Field(ge=1)
+    alert: AlertSummary
+    risk: Risk
+    uncertainty: str
+    indicators: list[TriageIndicator]
+    not_analyzed: int = Field(ge=0)
+
+
+class TriageReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    since_hours: int
+    retrieved_at: datetime
+    alerts: list[TriageItem]
     summary: str
     limits: list[str]
 

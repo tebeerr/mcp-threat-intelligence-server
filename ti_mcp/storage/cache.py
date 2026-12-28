@@ -5,19 +5,22 @@ The cache is an optimisation, so any storage failure degrades to a live lookup.
 """
 
 import asyncio
+from collections.abc import Callable
 from contextlib import closing
 import logging
 from pathlib import Path
 import sqlite3
 import time
-from typing import Callable
 
 from pydantic import ValidationError
 
-from ti_mcp.connectors.base import ThreatIntelConnector
 from ti_mcp.domain.models import Indicator, SourceResult, SourceStatus
+from ti_mcp.domain.ports import ResultCache, ThreatIntelConnector
 
 logger = logging.getLogger(__name__)
+
+# Raise when the meaning of a stored result changes: older rows are then dropped.
+_PAYLOAD_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_cache (
@@ -42,6 +45,9 @@ class SQLiteCache:
     def _connect(self) -> sqlite3.Connection:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self._path)
+        if connection.execute("PRAGMA user_version").fetchone()[0] != _PAYLOAD_VERSION:
+            connection.execute("DROP TABLE IF EXISTS source_cache")
+            connection.execute(f"PRAGMA user_version = {_PAYLOAD_VERSION}")
         connection.execute(_SCHEMA)
         return connection
 
@@ -83,16 +89,17 @@ class SQLiteCache:
 class CachedConnector:
     """Decorates a connector; `retrieved_at` keeps the original retrieval date."""
 
-    def __init__(self, connector: ThreatIntelConnector, cache: SQLiteCache) -> None:
+    def __init__(self, connector: ThreatIntelConnector, cache: ResultCache) -> None:
         self._connector = connector
         self._cache = cache
         self.name = connector.name
+        self._key = getattr(connector, "cache_key", connector.name)
 
     async def lookup(self, indicator: Indicator) -> SourceResult:
-        cached = await asyncio.to_thread(self._cache.get, self.name, indicator)
+        cached = await asyncio.to_thread(self._cache.get, self._key, indicator)
         if cached is not None:
             return cached
         result = await self._connector.lookup(indicator)
         if result.status == SourceStatus.OK:
-            await asyncio.to_thread(self._cache.put, self.name, indicator, result)
+            await asyncio.to_thread(self._cache.put, self._key, indicator, result)
         return result

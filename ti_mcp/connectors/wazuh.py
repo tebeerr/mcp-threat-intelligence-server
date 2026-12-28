@@ -11,18 +11,57 @@ from urllib.parse import quote
 
 import httpx
 
-from ti_mcp.config import Settings
+from ti_mcp.config import WazuhSettings
 from ti_mcp.domain.errors import ServiceError
-from ti_mcp.domain.models import ErrorCode
+from ti_mcp.domain.extraction import (
+    EVIDENCE_FIELDS,
+    FREE_TEXT_FIELDS,
+    STRUCTURED_FIELDS,
+    SYSMON_HASHES_FIELD,
+)
+from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType
 
 # Listing never needs raw logs: they stay out of the response, and out of the LLM.
 _SUMMARY_FIELDS = ["id", "timestamp", "rule", "agent.id", "agent.name"]
 
 
+_NEWEST_FIRST: dict[str, Any] = {"timestamp": {"order": "desc"}}
+
+
+def _recent(min_level: int, since_hours: int) -> list[dict[str, Any]]:
+    return [
+        {"range": {"rule.level": {"gte": min_level}}},
+        {"range": {"timestamp": {"gte": f"now-{since_hours}h"}}},
+    ]
+
+
+def _indicator_clauses(indicator: Indicator) -> list[dict[str, Any]]:
+    """Broad match: Wazuh maps every string to `keyword`, except the `full_log` text."""
+    value = indicator.value
+    escaped = "".join(f"\\{char}" if char in "\\*?" else char for char in value)
+    clauses: list[dict[str, Any]] = []
+    for field in STRUCTURED_FIELDS:
+        if indicator.type in (IndicatorType.IPV4, IndicatorType.IPV6):
+            clauses.append({"term": {field: {"value": value}}})
+        elif indicator.type == IndicatorType.URL:
+            # A stored URL can carry a query string, which extraction removes.
+            clauses.append({"prefix": {field: {"value": value, "case_insensitive": True}}})
+        else:
+            clauses.append({"term": {field: {"value": value, "case_insensitive": True}}})
+    for field in (SYSMON_HASHES_FIELD, *FREE_TEXT_FIELDS):
+        if field == "full_log":
+            clauses.append({"match_phrase": {field: value}})
+        else:
+            clauses.append(
+                {"wildcard": {field: {"value": f"*{escaped}*", "case_insensitive": True}}}
+            )
+    return clauses
+
+
 class WazuhIndexerConnector:
     name = "wazuh_indexer"
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, settings: WazuhSettings, client: httpx.AsyncClient | None = None) -> None:
         self._settings = settings
         self._client = client
 
@@ -31,14 +70,36 @@ class WazuhIndexerConnector:
     ) -> list[dict[str, Any]]:
         return await self._search({
             "size": limit,
-            "sort": [{"timestamp": {"order": "desc"}}],
+            "sort": [_NEWEST_FIRST],
             "_source": _SUMMARY_FIELDS,
+            "query": {"bool": {"filter": _recent(min_level, since_hours)}},
+        })
+
+    async def recent_evidence(
+        self, limit: int, min_level: int, since_hours: int, most_severe_first: bool = False
+    ) -> list[dict[str, Any]]:
+        severity: list[dict[str, Any]] = (
+            [{"rule.level": {"order": "desc"}}] if most_severe_first else []
+        )
+        return await self._search({
+            "size": limit,
+            "sort": [*severity, _NEWEST_FIRST],
+            "_source": [*_SUMMARY_FIELDS, *EVIDENCE_FIELDS],
+            "query": {"bool": {"filter": _recent(min_level, since_hours)}},
+        })
+
+    async def search_indicator(
+        self, indicator: Indicator, limit: int, since_hours: int
+    ) -> list[dict[str, Any]]:
+        return await self._search({
+            "size": limit,
+            "sort": [_NEWEST_FIRST],
+            "_source": [*_SUMMARY_FIELDS, *EVIDENCE_FIELDS],
             "query": {
                 "bool": {
-                    "filter": [
-                        {"range": {"rule.level": {"gte": min_level}}},
-                        {"range": {"timestamp": {"gte": f"now-{since_hours}h"}}},
-                    ]
+                    "filter": _recent(0, since_hours),
+                    "should": _indicator_clauses(indicator),
+                    "minimum_should_match": 1,
                 }
             },
         })
@@ -51,7 +112,7 @@ class WazuhIndexerConnector:
 
     async def _search(self, body: dict[str, Any]) -> list[dict[str, Any]]:
         settings = self._settings
-        if not (settings.wazuh_indexer_url and settings.wazuh_username and settings.wazuh_password):
+        if not (settings.indexer_url and settings.username and settings.password):
             raise ServiceError(
                 ErrorCode.SOURCE_UNAVAILABLE,
                 "Wazuh is not configured: set WAZUH_INDEXER_URL, WAZUH_USERNAME, WAZUH_PASSWORD",
@@ -59,12 +120,12 @@ class WazuhIndexerConnector:
 
         client = self._client or self._new_client()
         should_close = self._client is None
-        url = f"{settings.wazuh_indexer_url}/{quote(settings.wazuh_alert_index, safe='*-,')}/_search"
+        url = f"{settings.indexer_url}/{quote(settings.alert_index, safe='*-,')}/_search"
         try:
             response = await client.post(
                 url,
                 json=body,
-                auth=(settings.wazuh_username, settings.wazuh_password),
+                auth=(settings.username, settings.password),
             )
             if response.status_code in (401, 403):
                 raise ServiceError(
@@ -84,7 +145,8 @@ class WazuhIndexerConnector:
             if should_close:
                 await client.aclose()
 
-        hits = payload.get("hits", {}).get("hits") if isinstance(payload, dict) else None
+        hits = payload.get("hits") if isinstance(payload, dict) else None
+        hits = hits.get("hits") if isinstance(hits, dict) else None
         if not isinstance(hits, list):
             raise ServiceError(ErrorCode.SOURCE_UNAVAILABLE, "Unexpected Wazuh indexer response")
         return [
@@ -98,8 +160,8 @@ class WazuhIndexerConnector:
         try:
             # Lab indexers use a private CA: trust it explicitly, never disable TLS checks.
             verify: ssl.SSLContext | bool = (
-                ssl.create_default_context(cafile=settings.wazuh_ca_bundle)
-                if settings.wazuh_ca_bundle
+                ssl.create_default_context(cafile=settings.ca_bundle)
+                if settings.ca_bundle
                 else True
             )
         except (OSError, ssl.SSLError) as exc:
@@ -107,7 +169,7 @@ class WazuhIndexerConnector:
                 ErrorCode.SOURCE_UNAVAILABLE, "WAZUH_CA_BUNDLE could not be loaded"
             ) from exc
         return httpx.AsyncClient(
-            timeout=settings.wazuh_timeout_seconds,
+            timeout=settings.timeout_seconds,
             follow_redirects=False,
             verify=verify,
         )
