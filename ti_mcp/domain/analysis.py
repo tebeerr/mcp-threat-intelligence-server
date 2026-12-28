@@ -1,14 +1,22 @@
 """Protocol-independent analysis orchestration."""
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timezone
 import logging
+import sqlite3
 from time import perf_counter
+from typing import TypeVar
 
 from ti_mcp.domain.correlation import correlate
 from ti_mcp.domain.errors import ServiceError
+from ti_mcp.domain.feedback import dismissed_sources, explain, without_dismissed
 from ti_mcp.domain.models import (
     ErrorCode,
+    Feedback,
+    FeedbackKind,
+    FeedbackList,
+    FeedbackRequest,
     HistoryReport,
     Indicator,
     IndicatorType,
@@ -18,12 +26,18 @@ from ti_mcp.domain.models import (
     SourceStatus,
     Uncertainty,
 )
-from ti_mcp.domain.ports import HistoryStore, MachineCounter, ThreatIntelConnector
+from ti_mcp.domain.ports import FeedbackStore, HistoryStore, MachineCounter, ThreatIntelConnector
 from ti_mcp.domain.risk import adjust_risk, assess_risk
 from ti_mcp.domain.scoring import score_indicator
-from ti_mcp.domain.validation import IndicatorValidationError, validate_indicator
+from ti_mcp.domain.validation import (
+    IndicatorValidationError,
+    validate_indicator,
+    validate_reason,
+)
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 _LIMITS = [
     "Passive threat-intelligence lookup only",
@@ -53,7 +67,9 @@ class AnalysisService:
         ip_context: list[ThreatIntelConnector] | None = None,
         machines: MachineCounter | None = None,
         history: HistoryStore | None = None,
+        feedback: FeedbackStore | None = None,
     ) -> None:
+        self._feedback = feedback
         self._machines = machines
         self._history = history
         self._connectors = connectors
@@ -73,8 +89,15 @@ class AnalysisService:
             self._collect(indicator, self._connectors),
             self._collect(indicator, self._context_for(indicator)),
         )
-        unique_results, correlation = correlate(results)
-        risk, uncertainty = assess_risk(unique_results, correlation)
+        unique_results, _ = correlate(results)
+        feedback = (
+            await asyncio.to_thread(self._feedback.active, indicator) if self._feedback else []
+        )
+        dismissed = dismissed_sources(unique_results, feedback)
+        # The rules see the evidence the analyst kept; the report shows all of it.
+        evidence, correlation = correlate(without_dismissed(unique_results, dismissed))
+        risk, uncertainty = assess_risk(evidence, correlation)
+        risk = explain(risk, feedback, dismissed)
         failed = any(result.status == SourceStatus.ERROR for result in unique_results)
         status = "partial" if failed or not unique_results else "ok"
         now = datetime.now(timezone.utc)
@@ -87,7 +110,7 @@ class AnalysisService:
                     level="elevated",
                     reasons=[*uncertainty.reasons, "Number of affected machines unknown"],
                 )
-        risk = adjust_risk(risk, unique_results, indicator.type, machines, now)
+        risk = adjust_risk(risk, evidence, indicator.type, machines, now)
         history = None
         if self._history is not None:
             history = await asyncio.to_thread(
@@ -100,8 +123,9 @@ class AnalysisService:
             context=context,
             correlation=correlation,
             risk=risk,
-            score=score_indicator(unique_results, indicator.type, machines, now),
+            score=score_indicator(unique_results, indicator.type, machines, now, dismissed),
             machines_affected=machines,
+            feedback=feedback,
             history=history,
             uncertainty=uncertainty,
             summary=self._summary(indicator, unique_results, risk.level.value, uncertainty.level),
@@ -125,6 +149,52 @@ class AnalysisService:
             history=history,
             limits=["Only analyses made by this server are counted, not every Wazuh alert"],
         )
+
+    async def request_false_positive(self, value: str, reason: str) -> FeedbackRequest:
+        """Ask to ignore the sources that report this indicator as malicious today."""
+        indicator, reason = self._validate_feedback(value, reason)
+        results = await self._collect(indicator, self._connectors)
+        sources = sorted(result.name for result in results if result.is_malicious)
+        if not sources:
+            raise IndicatorValidationError(
+                "INVALID_INPUT", "No source reports this indicator as malicious right now"
+            )
+        return await self._request(indicator, FeedbackKind.FALSE_POSITIVE, reason, sources)
+
+    async def request_allowlist(self, value: str, reason: str) -> FeedbackRequest:
+        indicator, reason = self._validate_feedback(value, reason)
+        return await self._request(indicator, FeedbackKind.ALLOWLIST, reason, [])
+
+    async def list_feedback(self) -> FeedbackList:
+        return FeedbackList(feedback=await self._store(lambda store: store.all()))
+
+    def _validate_feedback(self, value: str, reason: str) -> tuple[Indicator, str]:
+        indicator = validate_indicator(
+            value, self._max_indicator_length, self._internal_domains
+        )
+        return indicator, validate_reason(reason)
+
+    async def _request(
+        self, indicator: Indicator, kind: FeedbackKind, reason: str, sources: list[str]
+    ) -> FeedbackRequest:
+        entry: Feedback = await self._store(
+            lambda store: store.request(indicator, kind, reason, sources)
+        )
+        return FeedbackRequest(
+            feedback=entry,
+            next_step="No effect yet. The analyst must run ti-mcp-feedback in a terminal "
+            "to confirm or refuse it.",
+        )
+
+    async def _store(self, action: Callable[[FeedbackStore], T]) -> T:
+        if self._feedback is None:
+            raise ServiceError(ErrorCode.SOURCE_UNAVAILABLE, "Analyst feedback is not configured")
+        try:
+            return await asyncio.to_thread(action, self._feedback)
+        except (sqlite3.Error, OSError) as exc:
+            raise ServiceError(
+                ErrorCode.SOURCE_UNAVAILABLE, "The feedback storage is unavailable"
+            ) from exc
 
     async def _count_machines(
         self, counter: MachineCounter, indicator: Indicator

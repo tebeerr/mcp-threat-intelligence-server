@@ -153,6 +153,15 @@ def validate_technique_id(value: str) -> str:
     return candidate
 
 
+def validate_reason(value: str) -> str:
+    candidate = value.strip() if isinstance(value, str) else ""
+    if not 1 <= len(candidate) <= 300 or not candidate.isprintable():
+        raise IndicatorValidationError(
+            "INVALID_INPUT", "Reason must be one line of 1 to 300 characters"
+        )
+    return candidate
+
+
 def validate_software_name(value: str) -> str:
     candidate = value.strip() if isinstance(value, str) else ""
     if not 1 <= len(candidate) <= 100 or not candidate.isprintable():

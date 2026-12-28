@@ -30,13 +30,17 @@ def score_indicator(
     indicator_type: IndicatorType,
     machines: int | None,
     now: datetime,
+    dismissed: frozenset[str] = frozenset(),
 ) -> Score:
+    """`dismissed` names the sources whose malicious report an analyst set aside."""
     contributions: list[ScoreContribution] = []
     malicious = False
     for result in results:
         if result.status != SourceStatus.OK:
             continue
-        if result.is_malicious:
+        if result.name in dismissed:
+            contributions.append(_points(result.name, 0, "Report set aside by the analyst"))
+        elif result.is_malicious:
             malicious = True
             contributions.extend(_malicious_points(result, indicator_type, now))
         elif result.suspicious:

@@ -130,6 +130,45 @@ class Score(BaseModel):
     contributions: list[ScoreContribution] = Field(default_factory=list)
 
 
+class FeedbackKind(StrEnum):
+    FALSE_POSITIVE = "false_positive"
+    ALLOWLIST = "allowlist"
+
+
+class FeedbackStatus(StrEnum):
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+
+
+class Feedback(BaseModel):
+    """An analyst decision about one indicator. Pending ones have no effect."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int
+    indicator: Indicator
+    kind: FeedbackKind
+    status: FeedbackStatus
+    reason: str
+    # For a false positive: only these sources are ignored, so a new one still counts.
+    dismissed_sources: list[str] = Field(default_factory=list)
+    requested_at: datetime
+    confirmed_at: datetime | None = None
+
+
+class FeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feedback: Feedback
+    next_step: str
+
+
+class FeedbackList(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feedback: list[Feedback]
+
+
 class VerdictChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -179,6 +218,8 @@ class Report(BaseModel):
     risk: Risk
     score: Score = Field(default_factory=Score)
     machines_affected: int | None = Field(default=None, ge=0)
+    # Confirmed analyst decisions that were applied to the risk and the score.
+    feedback: list[Feedback] = Field(default_factory=list)
     history: IndicatorHistory | None = None
     uncertainty: Uncertainty
     summary: str

@@ -212,6 +212,7 @@ class Settings:
     critical_agents: frozenset[str] = frozenset()
     history_enabled: bool = True
     history_path: Path = _DEFAULT_DATA_DIR / "history.sqlite3"
+    feedback_path: Path = _DEFAULT_DATA_DIR / "feedback.sqlite3"
     cache_path: Path = _DEFAULT_DATA_DIR / "cache.sqlite3"
     cache_ttl_seconds: int = 3600
     attack_stix_path: Path = _DEFAULT_DATA_DIR / "enterprise-attack.json"
@@ -243,6 +244,9 @@ class Settings:
             history_enabled=_flag("HISTORY_ENABLED", cls.history_enabled),
             history_path=Path(
                 os.getenv("HISTORY_DB_PATH", "").strip() or data_dir / "history.sqlite3"
+            ),
+            feedback_path=Path(
+                os.getenv("FEEDBACK_DB_PATH", "").strip() or data_dir / "feedback.sqlite3"
             ),
             cache_path=Path(os.getenv("CACHE_DB_PATH", "").strip() or data_dir / "cache.sqlite3"),
             cache_ttl_seconds=_non_negative_int("CACHE_TTL_SECONDS", cls.cache_ttl_seconds),

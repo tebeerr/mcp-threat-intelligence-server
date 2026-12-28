@@ -5,6 +5,8 @@ from typing import Any, Protocol
 from ti_mcp.domain.models import (
     AttackSoftware,
     AttackTechnique,
+    Feedback,
+    FeedbackKind,
     Indicator,
     IndicatorHistory,
     RiskLevel,
@@ -60,3 +62,15 @@ class HistoryStore(Protocol):
 
 class MachineCounter(Protocol):
     async def count_machines(self, indicator: Indicator) -> int: ...
+
+
+class FeedbackStore(Protocol):
+    """No confirmation here on purpose: only the local review command can confirm."""
+
+    def request(
+        self, indicator: Indicator, kind: FeedbackKind, reason: str, sources: list[str]
+    ) -> Feedback: ...
+
+    def all(self) -> list[Feedback]: ...
+
+    def active(self, indicator: Indicator) -> list[Feedback]: ...
