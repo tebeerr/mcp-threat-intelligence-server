@@ -29,9 +29,15 @@ _DOCUMENTATION_NETWORKS = tuple(
 )
 
 
+# NAT64 addresses embed an IPv4 address, possibly a private one (RFC 6052).
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _is_shareable_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Only IOCs safe to disclose may reach external sources: never lab or LAN addresses."""
     target = getattr(address, "ipv4_mapped", None) or address
+    if address in _NAT64_NETWORK:
+        target = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
     if getattr(address, "scope_id", None) or target.is_multicast:
         return False
     return target.is_global or any(target in network for network in _DOCUMENTATION_NETWORKS)
@@ -77,9 +83,11 @@ def _validate_url(value: str, internal_domains: frozenset[str]) -> str:
         address = ipaddress.ip_address(hostname)
     except ValueError:
         if not _is_domain(hostname):
-            raise IndicatorValidationError("INVALID_INPUT", "Invalid URL hostname")
+            raise IndicatorValidationError("INVALID_INPUT", "Invalid URL hostname") from None
         if _is_internal_domain(hostname, internal_domains):
-            raise IndicatorValidationError("INVALID_INPUT", "Internal URL targets are not allowed")
+            raise IndicatorValidationError(
+                "INVALID_INPUT", "Internal URL targets are not allowed"
+            ) from None
     else:
         if not _is_shareable_address(address):
             raise IndicatorValidationError(

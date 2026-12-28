@@ -9,7 +9,8 @@ import httpx
 from mcp.shared.memory import create_connected_server_and_client_session
 import pytest
 
-from ti_mcp.config import Settings
+from tests.fixtures import LAB_IP, PUBLIC_IP, SHA256, STIX_BUNDLE, SYSMON_ALERT
+from ti_mcp.config import OTXSettings, Settings, URLhausSettings, WazuhSettings
 from ti_mcp.connectors.attack import AttackCatalog
 from ti_mcp.connectors.otx import OTXConnector
 from ti_mcp.connectors.urlhaus import URLhausConnector
@@ -19,14 +20,12 @@ from ti_mcp.domain.analysis import AnalysisService
 from ti_mcp.domain.models import ErrorCode, SourceResult, SourceStatus
 from ti_mcp.server import create_server
 
-from tests.fixtures import LAB_IP, PUBLIC_IP, SHA256, STIX_BUNDLE, SYSMON_ALERT
-
 SETTINGS = Settings(
-    otx_api_key="otx",
-    urlhaus_auth_key="urlhaus",
-    wazuh_indexer_url="https://indexer.lab:9200",
-    wazuh_username="ti_reader",
-    wazuh_password="pw",
+    otx=OTXSettings(api_key="otx"),
+    urlhaus=URLhausSettings(auth_key="urlhaus"),
+    wazuh=WazuhSettings(
+        indexer_url="https://indexer.lab:9200", username="ti_reader", password="pw"
+    ),
 )
 
 
@@ -59,12 +58,12 @@ class World:
         bundle = tmp_path / "attack.json"
         bundle.write_text(json.dumps(STIX_BUNDLE), encoding="utf-8")
         service = AnalysisService([
-            OTXConnector(SETTINGS, self.client),
-            URLhausConnector(SETTINGS, self.client),
+            OTXConnector(SETTINGS.otx, self.client),
+            URLhausConnector(SETTINGS.urlhaus, self.client),
         ])
         catalog = AttackCatalog(bundle)
         alerts = AlertAnalysisService(
-            WazuhIndexerConnector(SETTINGS, self.client), service, catalog
+            WazuhIndexerConnector(SETTINGS.wazuh, self.client), service, catalog
         )
         return create_server(service, alerts, catalog)
 

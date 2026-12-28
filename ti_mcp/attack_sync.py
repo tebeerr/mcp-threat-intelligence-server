@@ -7,7 +7,7 @@ import sys
 
 import httpx
 
-from ti_mcp.config import Settings, load_env_file
+from ti_mcp.config import load_settings_or_exit
 from ti_mcp.connectors.attack import load_techniques
 from ti_mcp.domain.errors import ServiceError
 
@@ -39,8 +39,7 @@ async def sync_attack_bundle(target: Path, client: httpx.AsyncClient | None = No
 
 
 def main() -> None:
-    load_env_file()
-    target = Settings.from_env().attack_stix_path
+    target = load_settings_or_exit().attack_stix_path
     try:
         count = asyncio.run(sync_attack_bundle(target))
     except (httpx.HTTPError, ServiceError, OSError) as exc:

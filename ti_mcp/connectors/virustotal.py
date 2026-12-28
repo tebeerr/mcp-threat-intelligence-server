@@ -7,14 +7,16 @@ does not make VirusTotal contact it or share it as a new submission.
 
 import base64
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timezone
+import math
 import re
 import time
-from typing import Any, Callable
+from typing import Any
 
 import httpx
 
-from ti_mcp.config import Settings
+from ti_mcp.config import VirusTotalSettings
 from ti_mcp.connectors.base import error_result
 from ti_mcp.connectors.http import SourceError, request_json
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceResult, SourceStatus
@@ -40,16 +42,17 @@ class _SlidingWindowLimiter:
         self._clock = clock
         self._sent: deque[float] = deque()
 
-    def try_acquire(self) -> bool:
+    def try_acquire(self) -> int | None:
+        """Take a slot and return None, or return the seconds until one is free."""
         if self._per_minute == 0:
-            return True
+            return None
         now = self._clock()
         while self._sent and now - self._sent[0] >= 60:
             self._sent.popleft()
         if len(self._sent) >= self._per_minute:
-            return False
+            return math.ceil(60 - (now - self._sent[0]))
         self._sent.append(now)
-        return True
+        return None
 
 
 class VirusTotalConnector:
@@ -57,34 +60,35 @@ class VirusTotalConnector:
 
     def __init__(
         self,
-        settings: Settings,
+        settings: VirusTotalSettings,
         client: httpx.AsyncClient,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._client = client
-        self.cache_key = f"{self.name}:t{settings.virustotal_malicious_threshold}"
-        self._limiter = _SlidingWindowLimiter(settings.virustotal_requests_per_minute, clock)
+        self.cache_key = f"{self.name}:t{settings.malicious_threshold}"
+        self._limiter = _SlidingWindowLimiter(settings.requests_per_minute, clock)
 
     async def lookup(self, indicator: Indicator) -> SourceResult:
         retrieved_at = datetime.now(timezone.utc)
-        if not self._settings.virustotal_api_key:
+        if not self._settings.api_key:
             return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
-        if not self._limiter.try_acquire():
-            return error_result(self.name, retrieved_at, ErrorCode.SOURCE_RATE_LIMITED)
+        wait = self._limiter.try_acquire()
+        if wait is not None:
+            return error_result(self.name, retrieved_at, ErrorCode.SOURCE_RATE_LIMITED, wait)
 
         collection, gui_kind = _COLLECTIONS[indicator.type]
-        endpoint = f"{self._settings.virustotal_base_url}/{collection}/{_object_id(indicator)}"
+        endpoint = f"{self._settings.base_url}/{collection}/{_object_id(indicator)}"
         try:
             payload = await request_json(
                 self._client,
                 "GET",
                 endpoint,
-                headers={"x-apikey": self._settings.virustotal_api_key},
-                timeout=self._settings.virustotal_timeout_seconds,
+                headers={"x-apikey": self._settings.api_key},
+                timeout=self._settings.timeout_seconds,
             )
         except SourceError as exc:
-            return error_result(self.name, retrieved_at, exc.code)
+            return error_result(self.name, retrieved_at, exc.code, exc.retry_after_seconds)
         if payload is None:
             return SourceResult(
                 name=self.name,
@@ -102,7 +106,8 @@ class VirusTotalConnector:
         retrieved_at: datetime,
     ) -> SourceResult:
         data = payload.get("data")
-        attributes = data.get("attributes") if isinstance(data, dict) else None
+        data = data if isinstance(data, dict) else {}
+        attributes = data.get("attributes")
         if not isinstance(attributes, dict):
             return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
 
@@ -111,7 +116,7 @@ class VirusTotalConnector:
         counts = {key: _count(stats.get(key)) for key in _VERDICT_KEYS}
         engines = sum(counts.values())
         malicious, suspicious = counts["malicious"], counts["suspicious"]
-        threshold = self._settings.virustotal_malicious_threshold
+        threshold = self._settings.malicious_threshold
 
         if engines == 0:
             is_malicious, verdict = None, "no engine verdict available"

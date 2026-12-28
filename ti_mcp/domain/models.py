@@ -59,6 +59,7 @@ class SourceResult(BaseModel):
     is_malicious: bool | None = None
     suspicious: bool = False
     error_code: ErrorCode | None = None
+    retry_after_seconds: int | None = Field(default=None, ge=0)
     note: str | None = None
     from_cache: bool = False
 

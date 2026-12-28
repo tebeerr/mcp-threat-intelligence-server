@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ti_mcp.config import Settings
+from ti_mcp.config import WazuhSettings
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.models import ErrorCode
 
@@ -22,7 +22,7 @@ _SUMMARY_FIELDS = ["id", "timestamp", "rule", "agent.id", "agent.name"]
 class WazuhIndexerConnector:
     name = "wazuh_indexer"
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, settings: WazuhSettings, client: httpx.AsyncClient | None = None) -> None:
         self._settings = settings
         self._client = client
 
@@ -51,7 +51,7 @@ class WazuhIndexerConnector:
 
     async def _search(self, body: dict[str, Any]) -> list[dict[str, Any]]:
         settings = self._settings
-        if not (settings.wazuh_indexer_url and settings.wazuh_username and settings.wazuh_password):
+        if not (settings.indexer_url and settings.username and settings.password):
             raise ServiceError(
                 ErrorCode.SOURCE_UNAVAILABLE,
                 "Wazuh is not configured: set WAZUH_INDEXER_URL, WAZUH_USERNAME, WAZUH_PASSWORD",
@@ -59,12 +59,12 @@ class WazuhIndexerConnector:
 
         client = self._client or self._new_client()
         should_close = self._client is None
-        url = f"{settings.wazuh_indexer_url}/{quote(settings.wazuh_alert_index, safe='*-,')}/_search"
+        url = f"{settings.indexer_url}/{quote(settings.alert_index, safe='*-,')}/_search"
         try:
             response = await client.post(
                 url,
                 json=body,
-                auth=(settings.wazuh_username, settings.wazuh_password),
+                auth=(settings.username, settings.password),
             )
             if response.status_code in (401, 403):
                 raise ServiceError(
@@ -99,8 +99,8 @@ class WazuhIndexerConnector:
         try:
             # Lab indexers use a private CA: trust it explicitly, never disable TLS checks.
             verify: ssl.SSLContext | bool = (
-                ssl.create_default_context(cafile=settings.wazuh_ca_bundle)
-                if settings.wazuh_ca_bundle
+                ssl.create_default_context(cafile=settings.ca_bundle)
+                if settings.ca_bundle
                 else True
             )
         except (OSError, ssl.SSLError) as exc:
@@ -108,7 +108,7 @@ class WazuhIndexerConnector:
                 ErrorCode.SOURCE_UNAVAILABLE, "WAZUH_CA_BUNDLE could not be loaded"
             ) from exc
         return httpx.AsyncClient(
-            timeout=settings.wazuh_timeout_seconds,
+            timeout=settings.timeout_seconds,
             follow_redirects=False,
             verify=verify,
         )

@@ -4,17 +4,17 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from ti_mcp.config import Settings
+from ti_mcp.config import Settings, VirusTotalSettings
 from ti_mcp.connectors.virustotal import VirusTotalConnector
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceStatus
 
 
 def settings(key="test-key", threshold=3, per_minute=0):
-    return Settings(
-        virustotal_api_key=key,
-        virustotal_base_url="https://vt.example/api/v3",
-        virustotal_malicious_threshold=threshold,
-        virustotal_requests_per_minute=per_minute,
+    return VirusTotalSettings(
+        api_key=key,
+        base_url="https://vt.example/api/v3",
+        malicious_threshold=threshold,
+        requests_per_minute=per_minute,
     )
 
 
@@ -248,9 +248,9 @@ def test_settings_read_virustotal_environment(monkeypatch):
 
     loaded = Settings.from_env()
 
-    assert loaded.virustotal_api_key == "secret-value"
-    assert loaded.virustotal_malicious_threshold == 5
-    assert loaded.virustotal_requests_per_minute == 0
+    assert loaded.virustotal.api_key == "secret-value"
+    assert loaded.virustotal.malicious_threshold == 5
+    assert loaded.virustotal.requests_per_minute == 0
     assert "secret-value" not in repr(loaded)
 
 

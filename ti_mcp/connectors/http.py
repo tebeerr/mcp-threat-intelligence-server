@@ -8,9 +8,16 @@ from ti_mcp.domain.models import ErrorCode
 
 
 class SourceError(Exception):
-    def __init__(self, code: ErrorCode) -> None:
+    def __init__(self, code: ErrorCode, retry_after_seconds: int | None = None) -> None:
         super().__init__(code.value)
         self.code = code
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _retry_after(response: httpx.Response) -> int | None:
+    """Read the delay form of Retry-After; the HTTP date form is ignored."""
+    value = response.headers.get("Retry-After", "").strip()
+    return int(value) if value.isascii() and value.isdigit() and len(value) <= 6 else None
 
 
 async def request_json(
@@ -22,7 +29,7 @@ async def request_json(
         if response.status_code == 404:
             return None
         if response.status_code == 429:
-            raise SourceError(ErrorCode.SOURCE_RATE_LIMITED)
+            raise SourceError(ErrorCode.SOURCE_RATE_LIMITED, _retry_after(response))
         if response.status_code in (401, 403):
             raise SourceError(ErrorCode.SOURCE_AUTH_FAILED)
         response.raise_for_status()

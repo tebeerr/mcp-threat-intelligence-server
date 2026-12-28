@@ -1,6 +1,14 @@
 """Explainable deterministic risk rules R1-R4."""
 
-from ti_mcp.domain.models import Correlation, ErrorCode, Risk, RiskLevel, SourceResult, SourceStatus, Uncertainty
+from ti_mcp.domain.models import (
+    Correlation,
+    ErrorCode,
+    Risk,
+    RiskLevel,
+    SourceResult,
+    SourceStatus,
+    Uncertainty,
+)
 
 
 def assess_risk(

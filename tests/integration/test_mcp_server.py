@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
-import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
+import pytest
 
 from ti_mcp.domain.analysis import AnalysisService
 from ti_mcp.domain.models import Indicator, SourceResult, SourceStatus

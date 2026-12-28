@@ -3,11 +3,14 @@
 import asyncio
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 
-from ti_mcp.domain.timestamps import parse_timestamp
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.models import AttackTechnique, ErrorCode
+from ti_mcp.domain.timestamps import parse_timestamp
+
+logger = logging.getLogger(__name__)
 
 _DESCRIPTION_LIMIT = 1500
 
@@ -77,20 +80,35 @@ def _to_technique(item: object, downloaded_at: datetime) -> AttackTechnique | No
 
 
 class AttackCatalog:
-    """Lazy catalog: the ~50 MB bundle is parsed once, off the event loop.
+    """Lazy catalog: the ~50 MB bundle is parsed off the event loop, once per version.
 
-    A failed load is not remembered, so running the sync command fixes a live
-    server without a restart.
+    The file is checked on each lookup, so running the sync command updates a
+    live server. When a new file is unusable, the loaded data stays in service.
     """
 
     def __init__(self, stix_path: Path) -> None:
         self._path = stix_path
         self._techniques: dict[str, AttackTechnique] | None = None
+        self._version: tuple[int, int] | None = None
         self._lock = asyncio.Lock()
 
     async def get(self, technique_id: str) -> AttackTechnique | None:
-        if self._techniques is None:
-            async with self._lock:
-                if self._techniques is None:
+        async with self._lock:
+            version = await asyncio.to_thread(self._file_version)
+            if self._techniques is None or (version is not None and version != self._version):
+                try:
                     self._techniques = await asyncio.to_thread(load_techniques, self._path)
-        return self._techniques.get(technique_id)
+                except ServiceError:
+                    if self._techniques is None:
+                        raise
+                    logger.warning("attack_reload_failed")
+                # Set after a failure too: a broken file is not parsed again on each lookup.
+                self._version = version
+            return self._techniques.get(technique_id)
+
+    def _file_version(self) -> tuple[int, int] | None:
+        try:
+            status = self._path.stat()
+        except OSError:
+            return None
+        return status.st_mtime_ns, status.st_size

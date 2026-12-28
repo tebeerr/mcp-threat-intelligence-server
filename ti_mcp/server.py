@@ -1,13 +1,15 @@
 """Thin MCP protocol adapter; business behavior lives in the domain layer."""
 
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import asynccontextmanager
 import logging
-from typing import Annotated, Awaitable, TypeVar
+from typing import Annotated, TypeVar
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from ti_mcp.config import Settings, configure_logging, load_env_file
+from ti_mcp.config import Settings, configure_logging, load_settings_or_exit
 from ti_mcp.connectors.attack import AttackCatalog
 from ti_mcp.connectors.otx import OTXConnector
 from ti_mcp.connectors.urlhaus import URLhausConnector
@@ -54,8 +56,19 @@ def create_server(
     service: AnalysisService,
     alerts: AlertAnalysisService | None = None,
     catalog: TechniqueCatalog | None = None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> FastMCP:
-    server = FastMCP("Threat Intelligence")
+    """Declare the tools. `http_client`, when given, is closed when the server stops."""
+
+    @asynccontextmanager
+    async def lifespan(_: FastMCP) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if http_client is not None:
+                await http_client.aclose()
+
+    server = FastMCP("Threat Intelligence", lifespan=lifespan)
 
     @server.tool()
     async def analyze_indicator(value: str) -> Report | ToolErrorResponse:
@@ -116,9 +129,9 @@ def build_connectors(
 ) -> tuple[list[ThreatIntelConnector], tuple[str, ...]]:
     """Return the configured connectors, then the names of the unconfigured ones."""
     registry: list[tuple[str | None, ThreatIntelConnector]] = [
-        (settings.otx_api_key, OTXConnector(settings, client)),
-        (settings.urlhaus_auth_key, URLhausConnector(settings, client)),
-        (settings.virustotal_api_key, VirusTotalConnector(settings, client)),
+        (settings.otx.api_key, OTXConnector(settings.otx, client)),
+        (settings.urlhaus.auth_key, URLhausConnector(settings.urlhaus, client)),
+        (settings.virustotal.api_key, VirusTotalConnector(settings.virustotal, client)),
     ]
     connectors = [connector for key, connector in registry if key]
     not_configured = tuple(connector.name for key, connector in registry if not key)
@@ -128,13 +141,21 @@ def build_connectors(
     return [CachedConnector(connector, cache) for connector in connectors], not_configured
 
 
+def warn_about_quota(settings: Settings) -> None:
+    """One alert can need more VirusTotal lookups than a minute of quota allows."""
+    quota = settings.virustotal.requests_per_minute
+    if settings.virustotal.api_key and 0 < quota < settings.max_alert_indicators:
+        logger.warning(
+            "max_alert_indicators_exceeds_virustotal_quota", extra={"source": "virustotal"}
+        )
+
+
 def main() -> None:
-    load_env_file()
     configure_logging()
-    settings = Settings.from_env()
-    connectors, not_configured = build_connectors(
-        settings, httpx.AsyncClient(follow_redirects=False)
-    )
+    settings = load_settings_or_exit()
+    warn_about_quota(settings)
+    client = httpx.AsyncClient(follow_redirects=False)
+    connectors, not_configured = build_connectors(settings, client)
     service = AnalysisService(
         connectors=connectors,
         max_indicator_length=settings.max_indicator_length,
@@ -144,13 +165,13 @@ def main() -> None:
     )
     catalog = AttackCatalog(settings.attack_stix_path)
     alerts = AlertAnalysisService(
-        alerts=WazuhIndexerConnector(settings),
+        alerts=WazuhIndexerConnector(settings.wazuh),
         analysis=service,
         catalog=catalog,
         max_indicators=settings.max_alert_indicators,
         internal_domains=settings.internal_domains,
     )
-    create_server(service, alerts, catalog).run(transport="stdio")
+    create_server(service, alerts, catalog, client).run(transport="stdio")
 
 
 if __name__ == "__main__":

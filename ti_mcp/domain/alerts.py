@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
-from ti_mcp.domain.analysis import AnalysisService
+from ti_mcp.domain.analysis import AnalysisService, retry_hint
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.extraction import extract_indicators
 from ti_mcp.domain.models import (
@@ -43,9 +43,9 @@ _LIMITS = [
 
 
 def summarize_alert(alert: dict[str, Any]) -> AlertSummary:
-    rule = alert.get("rule") if isinstance(alert.get("rule"), dict) else {}
-    agent = alert.get("agent") if isinstance(alert.get("agent"), dict) else {}
-    mitre = rule.get("mitre") if isinstance(rule.get("mitre"), dict) else {}
+    rule = _as_dict(alert.get("rule"))
+    agent = _as_dict(alert.get("agent"))
+    mitre = _as_dict(rule.get("mitre"))
     level = rule.get("level")
     return AlertSummary(
         id=_clean(alert.get("id")) or "unknown",
@@ -122,6 +122,7 @@ class AlertAnalysisService:
                 f"Alert {summary.id}: {len(indicators)} indicator(s) analyzed, "
                 f"{not_analyzed} over the limit, {len(discarded)} kind(s) of candidate discarded, "
                 f"{len(techniques)} ATT&CK technique(s) resolved. Risk: {risk.level.value}."
+                + retry_hint([source for item in indicators for source in item.report.sources])
             ),
             limits=_LIMITS,
         )
@@ -165,6 +166,10 @@ class AlertAnalysisService:
             explanation=f"Highest risk among the indicators, from {worst.indicator.value}: "
             f"{worst.risk.explanation}",
         )
+
+
+def _as_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _clean(value: object) -> str | None:

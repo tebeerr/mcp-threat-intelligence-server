@@ -23,7 +23,11 @@ def result(name, status=SourceStatus.OK, malicious=False, error_code=None):
         ([result("a", malicious=True), result("b", malicious=True)], "high", "R1"),
         ([result("a", malicious=True)], "medium", "R2"),
         ([result("a")], "low", "R3"),
-        ([result("a", SourceStatus.ERROR, error_code=ErrorCode.SOURCE_TIMEOUT)], "indeterminate", "R4"),
+        (
+            [result("a", SourceStatus.ERROR, error_code=ErrorCode.SOURCE_TIMEOUT)],
+            "indeterminate",
+            "R4",
+        ),
     ],
 )
 def test_risk_rules(results, expected_level, expected_rule):

@@ -92,7 +92,8 @@ def extract_indicators(
                 _without_query(value), internal_domains=internal_domains
             )
         except IndicatorValidationError as exc:
-            discarded.setdefault((field, str(exc)), DiscardedCandidate(field=field, reason=str(exc)))
+            reason = str(exc)
+            discarded.setdefault((field, reason), DiscardedCandidate(field=field, reason=reason))
             continue
         extracted.setdefault(
             (indicator.type.value, indicator.value),

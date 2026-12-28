@@ -3,13 +3,13 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
-from ti_mcp.config import Settings
+from ti_mcp.config import URLhausSettings
 from ti_mcp.connectors.urlhaus import URLhausConnector
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceStatus
 
 
 def settings(key="test-key"):
-    return Settings(urlhaus_auth_key=key, urlhaus_base_url="https://urlhaus.example/v1")
+    return URLhausSettings(auth_key=key, base_url="https://urlhaus.example/v1")
 
 
 async def lookup(indicator, handler, key="test-key"):

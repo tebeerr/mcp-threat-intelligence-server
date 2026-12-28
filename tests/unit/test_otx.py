@@ -3,13 +3,13 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from ti_mcp.config import Settings
+from ti_mcp.config import OTXSettings
 from ti_mcp.connectors.otx import OTXConnector
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceStatus
 
 
 def settings(api_key="test-key"):
-    return Settings(otx_api_key=api_key, otx_base_url="https://otx.example/api/v1")
+    return OTXSettings(api_key=api_key, base_url="https://otx.example/api/v1")
 
 
 @pytest.mark.asyncio

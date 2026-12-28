@@ -3,11 +3,10 @@ import json
 import httpx
 import pytest
 
+from tests.fixtures import STIX_BUNDLE
 from ti_mcp.attack_sync import sync_attack_bundle
 from ti_mcp.connectors.attack import AttackCatalog
 from ti_mcp.domain.errors import ServiceError
-
-from tests.fixtures import STIX_BUNDLE
 
 
 @pytest.fixture

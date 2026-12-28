@@ -1,7 +1,6 @@
+from tests.fixtures import LAB_IP, PUBLIC_IP, SHA256, SYSMON_ALERT
 from ti_mcp.domain.extraction import extract_indicators
 from ti_mcp.domain.models import IndicatorType
-
-from tests.fixtures import LAB_IP, PUBLIC_IP, SHA256, SYSMON_ALERT
 
 
 def extracted_values(alert):

@@ -61,13 +61,15 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
-def _https_url(name: str, default: str | None = None) -> str | None:
-    value = (os.getenv(name, "").strip() or default or "").rstrip("/")
-    if not value:
-        return None
-    if not value.startswith("https://"):
+def _optional_https_url(name: str) -> str | None:
+    value = os.getenv(name, "").strip().rstrip("/")
+    if value and not value.startswith("https://"):
         raise ValueError(f"{name} must use HTTPS")
-    return value
+    return value or None
+
+
+def _https_url(name: str, default: str) -> str:
+    return _optional_https_url(name) or default
 
 
 def _secret(name: str) -> str | None:
@@ -75,20 +77,89 @@ def _secret(name: str) -> str | None:
 
 
 @dataclass(frozen=True)
-class Settings:
-    otx_api_key: str | None = field(default=None, repr=False)
-    otx_base_url: str = "https://otx.alienvault.com/api/v1"
-    otx_timeout_seconds: float = 10.0
-    urlhaus_auth_key: str | None = field(default=None, repr=False)
-    urlhaus_base_url: str = "https://urlhaus-api.abuse.ch/v1"
-    urlhaus_timeout_seconds: float = 10.0
-    virustotal_api_key: str | None = field(default=None, repr=False)
-    virustotal_base_url: str = "https://www.virustotal.com/api/v3"
-    virustotal_timeout_seconds: float = 10.0
+class OTXSettings:
+    api_key: str | None = field(default=None, repr=False)
+    base_url: str = "https://otx.alienvault.com/api/v1"
+    timeout_seconds: float = 10.0
+
+    @classmethod
+    def from_env(cls) -> "OTXSettings":
+        return cls(
+            api_key=_secret("OTX_API_KEY"),
+            base_url=_https_url("OTX_BASE_URL", cls.base_url),
+            timeout_seconds=_positive_float("OTX_TIMEOUT_SECONDS", cls.timeout_seconds),
+        )
+
+
+@dataclass(frozen=True)
+class URLhausSettings:
+    auth_key: str | None = field(default=None, repr=False)
+    base_url: str = "https://urlhaus-api.abuse.ch/v1"
+    timeout_seconds: float = 10.0
+
+    @classmethod
+    def from_env(cls) -> "URLhausSettings":
+        return cls(
+            auth_key=_secret("URLHAUS_AUTH_KEY"),
+            base_url=_https_url("URLHAUS_BASE_URL", cls.base_url),
+            timeout_seconds=_positive_float("URLHAUS_TIMEOUT_SECONDS", cls.timeout_seconds),
+        )
+
+
+@dataclass(frozen=True)
+class VirusTotalSettings:
+    api_key: str | None = field(default=None, repr=False)
+    base_url: str = "https://www.virustotal.com/api/v3"
+    timeout_seconds: float = 10.0
     # Engines that must flag an IOC as malicious before VirusTotal counts as a positive source.
-    virustotal_malicious_threshold: int = 3
+    malicious_threshold: int = 3
     # Client-side quota guard; the public API allows 4 requests per minute. 0 disables it.
-    virustotal_requests_per_minute: int = 4
+    requests_per_minute: int = 4
+
+    @classmethod
+    def from_env(cls) -> "VirusTotalSettings":
+        return cls(
+            api_key=_secret("VIRUSTOTAL_API_KEY"),
+            base_url=_https_url("VIRUSTOTAL_BASE_URL", cls.base_url),
+            timeout_seconds=_positive_float("VIRUSTOTAL_TIMEOUT_SECONDS", cls.timeout_seconds),
+            malicious_threshold=_positive_int(
+                "VIRUSTOTAL_MALICIOUS_THRESHOLD", cls.malicious_threshold
+            ),
+            requests_per_minute=_non_negative_int(
+                "VIRUSTOTAL_REQUESTS_PER_MINUTE", cls.requests_per_minute
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class WazuhSettings:
+    indexer_url: str | None = None
+    username: str | None = None
+    password: str | None = field(default=None, repr=False)
+    ca_bundle: str | None = None
+    alert_index: str = "wazuh-alerts-*"
+    timeout_seconds: float = 10.0
+
+    @classmethod
+    def from_env(cls) -> "WazuhSettings":
+        return cls(
+            indexer_url=_optional_https_url("WAZUH_INDEXER_URL"),
+            username=_secret("WAZUH_USERNAME"),
+            password=_secret("WAZUH_PASSWORD"),
+            ca_bundle=os.getenv("WAZUH_CA_BUNDLE", "").strip() or None,
+            alert_index=os.getenv("WAZUH_ALERT_INDEX", "").strip() or cls.alert_index,
+            timeout_seconds=_positive_float("WAZUH_TIMEOUT_SECONDS", cls.timeout_seconds),
+        )
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Application settings. Each connector receives only its own section."""
+
+    otx: OTXSettings = field(default_factory=OTXSettings)
+    urlhaus: URLhausSettings = field(default_factory=URLhausSettings)
+    virustotal: VirusTotalSettings = field(default_factory=VirusTotalSettings)
+    wazuh: WazuhSettings = field(default_factory=WazuhSettings)
     source_timeout_seconds: float = 15.0
     max_indicator_length: int = 2048
     max_alert_indicators: int = 10
@@ -96,44 +167,21 @@ class Settings:
     cache_path: Path = _DEFAULT_DATA_DIR / "cache.sqlite3"
     cache_ttl_seconds: int = 3600
     attack_stix_path: Path = _DEFAULT_DATA_DIR / "enterprise-attack.json"
-    wazuh_indexer_url: str | None = None
-    wazuh_username: str | None = None
-    wazuh_password: str | None = field(default=None, repr=False)
-    wazuh_ca_bundle: str | None = None
-    wazuh_alert_index: str = "wazuh-alerts-*"
-    wazuh_timeout_seconds: float = 10.0
 
     @classmethod
     def from_env(cls) -> "Settings":
         data_dir = Path(os.getenv("TI_MCP_DATA_DIR", "").strip() or _DEFAULT_DATA_DIR)
         return cls(
-            otx_api_key=_secret("OTX_API_KEY"),
-            otx_base_url=_https_url("OTX_BASE_URL", cls.otx_base_url),
-            otx_timeout_seconds=_positive_float("OTX_TIMEOUT_SECONDS", cls.otx_timeout_seconds),
-            urlhaus_auth_key=_secret("URLHAUS_AUTH_KEY"),
-            urlhaus_base_url=_https_url("URLHAUS_BASE_URL", cls.urlhaus_base_url),
-            urlhaus_timeout_seconds=_positive_float(
-                "URLHAUS_TIMEOUT_SECONDS", cls.urlhaus_timeout_seconds
-            ),
-            virustotal_api_key=_secret("VIRUSTOTAL_API_KEY"),
-            virustotal_base_url=_https_url("VIRUSTOTAL_BASE_URL", cls.virustotal_base_url),
-            virustotal_timeout_seconds=_positive_float(
-                "VIRUSTOTAL_TIMEOUT_SECONDS", cls.virustotal_timeout_seconds
-            ),
-            virustotal_malicious_threshold=_positive_int(
-                "VIRUSTOTAL_MALICIOUS_THRESHOLD", cls.virustotal_malicious_threshold
-            ),
-            virustotal_requests_per_minute=_non_negative_int(
-                "VIRUSTOTAL_REQUESTS_PER_MINUTE", cls.virustotal_requests_per_minute
-            ),
+            otx=OTXSettings.from_env(),
+            urlhaus=URLhausSettings.from_env(),
+            virustotal=VirusTotalSettings.from_env(),
+            wazuh=WazuhSettings.from_env(),
             source_timeout_seconds=_positive_float(
                 "SOURCE_TIMEOUT_SECONDS", cls.source_timeout_seconds
             ),
-            max_alert_indicators=_positive_int(
-                "MAX_ALERT_INDICATORS", cls.max_alert_indicators
-            ),
+            max_alert_indicators=_positive_int("MAX_ALERT_INDICATORS", cls.max_alert_indicators),
             internal_domains=frozenset(
-                domain.strip().strip(".").lower()
+                domain.strip(" .").lower()
                 for domain in os.getenv("INTERNAL_DOMAINS", "").split(",")
                 if domain.strip(" .")
             ),
@@ -142,15 +190,17 @@ class Settings:
             attack_stix_path=Path(
                 os.getenv("ATTACK_STIX_PATH", "").strip() or data_dir / "enterprise-attack.json"
             ),
-            wazuh_indexer_url=_https_url("WAZUH_INDEXER_URL"),
-            wazuh_username=_secret("WAZUH_USERNAME"),
-            wazuh_password=_secret("WAZUH_PASSWORD"),
-            wazuh_ca_bundle=os.getenv("WAZUH_CA_BUNDLE", "").strip() or None,
-            wazuh_alert_index=os.getenv("WAZUH_ALERT_INDEX", "").strip() or cls.wazuh_alert_index,
-            wazuh_timeout_seconds=_positive_float(
-                "WAZUH_TIMEOUT_SECONDS", cls.wazuh_timeout_seconds
-            ),
         )
+
+
+def load_settings_or_exit() -> Settings:
+    """Read the settings; a bad value ends the process with one readable line."""
+    load_env_file()
+    try:
+        return Settings.from_env()
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
 class _JsonLogFormatter(logging.Formatter):

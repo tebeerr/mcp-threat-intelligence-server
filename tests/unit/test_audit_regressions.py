@@ -2,12 +2,25 @@
 
 from datetime import datetime, timezone
 import io
+import json
 import logging
+import os
+import sqlite3
 
 import httpx
 import pytest
 
-from ti_mcp.config import Settings, _JsonLogFormatter
+from tests.fixtures import STIX_BUNDLE
+from ti_mcp.config import (
+    OTXSettings,
+    Settings,
+    VirusTotalSettings,
+    WazuhSettings,
+    _JsonLogFormatter,
+    load_settings_or_exit,
+)
+from ti_mcp.connectors.attack import AttackCatalog
+from ti_mcp.connectors.otx import OTXConnector
 from ti_mcp.connectors.virustotal import VirusTotalConnector
 from ti_mcp.connectors.wazuh import WazuhIndexerConnector
 from ti_mcp.domain.alerts import AlertAnalysisService
@@ -16,7 +29,7 @@ from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.extraction import extract_indicators
 from ti_mcp.domain.models import SourceResult, SourceStatus
 from ti_mcp.domain.validation import IndicatorValidationError, validate_indicator
-from ti_mcp.server import build_connectors
+from ti_mcp.server import build_connectors, create_server, warn_about_quota
 from ti_mcp.storage.cache import CachedConnector, SQLiteCache
 
 
@@ -48,7 +61,7 @@ def client(status, body):
 
 def virustotal(threshold=3, **stats):
     body = {"data": {"id": "x", "attributes": {"last_analysis_stats": stats}}}
-    settings = Settings(virustotal_api_key="k", virustotal_malicious_threshold=threshold)
+    settings = VirusTotalSettings(api_key="k", malicious_threshold=threshold)
     return VirusTotalConnector(settings, client(200, body))
 
 
@@ -60,7 +73,7 @@ async def test_weak_detections_are_not_low_risk():
 
 
 async def test_unknown_everywhere_is_not_low_risk():
-    connector = VirusTotalConnector(Settings(virustotal_api_key="k"), client(404, {}))
+    connector = VirusTotalConnector(VirusTotalSettings(api_key="k"), client(404, {}))
     assert (await AnalysisService([connector]).analyze("a" * 64)).risk.rule == "R4"
 
 
@@ -107,7 +120,7 @@ async def test_threshold_change_does_not_reuse_the_cached_verdict(tmp_path):
 
 @pytest.mark.parametrize("body", [{"hits": None}, {"hits": []}])
 async def test_malformed_indexer_answer_is_classified(body):
-    settings = Settings(wazuh_indexer_url="https://w:9200", wazuh_username="u", wazuh_password="p")
+    settings = WazuhSettings(indexer_url="https://w:9200", username="u", password="p")
     with pytest.raises(ServiceError) as error:
         await WazuhIndexerConnector(settings, client(200, body)).get_alert("1")
     assert error.value.code == "SOURCE_UNAVAILABLE"
@@ -129,7 +142,120 @@ def test_log_has_the_location_but_not_the_exception_text():
 
 def test_only_configured_sources_are_queried():
     connectors, missing = build_connectors(
-        Settings(otx_api_key="k", cache_ttl_seconds=0), client(200, {})
+        Settings(otx=OTXSettings(api_key="k"), cache_ttl_seconds=0), client(200, {})
     )
     assert [connector.name for connector in connectors] == ["alienvault_otx"]
     assert missing == ("urlhaus", "virustotal")
+
+
+async def test_no_configured_source_is_reported_as_partial():
+    report = await AnalysisService([], not_configured=("urlhaus",)).analyze("threat.example")
+    assert (report.status, report.risk.rule) == ("partial", "R4")
+    assert "No source is configured" in report.summary
+    assert "Source not configured: urlhaus" in report.limits
+
+
+async def test_quota_refusal_says_when_to_retry_and_the_retry_completes(tmp_path):
+    now = [0.0]
+    body = {"data": {"id": "x", "attributes": {"last_analysis_stats": {"harmless": 60}}}}
+    settings = VirusTotalSettings(api_key="k", requests_per_minute=1)
+    connector = VirusTotalConnector(settings, client(200, body), clock=lambda: now[0])
+    cached = CachedConnector(connector, SQLiteCache(tmp_path / "cache.sqlite3", 3600))
+    alert = {"id": "1", "data": {"url": ["http://a.example/", "http://b.example/"]}}
+    service = AlertAnalysisService(OneAlert(alert), AnalysisService([cached]), concurrency=1)
+
+    now[0] = 10.5
+    first = await service.analyze_alert("1")
+    now[0] = 20.0
+    refused = await service.analyze_alert("1")
+    now[0] = 71.0
+    complete = await service.analyze_alert("1")
+
+    assert "call again in 60 s" in first.summary
+    assert refused.indicators[1].report.sources[0].retry_after_seconds == 51
+    assert (complete.status, complete.risk.level.value) == ("ok", "low")
+    assert "call again" not in complete.summary
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"), [("30", 30), ("Wed, 21 Oct 2026 07:28:00 GMT", None), ("-1", None)]
+)
+async def test_provider_retry_after_is_reported(header, expected):
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(429, headers={"Retry-After": header})
+    )
+    connector = OTXConnector(OTXSettings(api_key="k"), httpx.AsyncClient(transport=transport))
+    result = await connector.lookup(validate_indicator("threat.example"))
+    assert result.retry_after_seconds == expected
+
+
+@pytest.mark.parametrize(("quota", "warned"), [(4, True), (10, False), (0, False)])
+def test_quota_mismatch_is_logged(caplog, quota, warned):
+    warn_about_quota(
+        Settings(virustotal=VirusTotalSettings(api_key="k", requests_per_minute=quota))
+    )
+    assert bool(caplog.records) is warned
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("MAX_ALERT_INDICATORS", "0"), ("WAZUH_INDEXER_URL", "http://w")]
+)
+def test_bad_settings_exit_with_one_line(monkeypatch, capsys, name, value):
+    monkeypatch.setattr("ti_mcp.config.load_env_file", lambda: None)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as error:
+        load_settings_or_exit()
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err.startswith(f"Configuration error: {name}")
+    assert output.err.count("\n") == 1
+
+
+async def test_attack_data_is_reloaded_and_a_broken_file_is_ignored(tmp_path):
+    path = tmp_path / "attack.json"
+    text = json.dumps(STIX_BUNDLE)
+
+    def write(content, mtime):
+        path.write_text(content, encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+
+    catalog = AttackCatalog(path)
+    write(text, 1000)
+    assert (await catalog.get("T1059.001")).name == "PowerShell"
+    write(text.replace("PowerShell", "Renamed"), 2000)
+    assert (await catalog.get("T1059.001")).name == "Renamed"
+    write("not json", 3000)
+    assert (await catalog.get("T1059.001")).name == "Renamed"
+    path.unlink()
+    assert (await catalog.get("T1059.001")).name == "Renamed"
+
+
+def test_nat64_addresses_follow_the_embedded_ipv4():
+    for value in ("64:ff9b::a00:1", "http://[64:ff9b::c0a8:1]/"):
+        with pytest.raises(IndicatorValidationError):
+            validate_indicator(value)
+    assert validate_indicator("64:ff9b::808:808").value == "64:ff9b::808:808"
+
+
+def test_cache_rows_from_an_older_version_are_dropped(tmp_path):
+    path = tmp_path / "cache.sqlite3"
+    cache = SQLiteCache(path, 3600)
+    indicator = validate_indicator("threat.example")
+    result = SourceResult(
+        name="any", status=SourceStatus.OK, retrieved_at=datetime.now(timezone.utc)
+    )
+    cache.put("any", indicator, result)
+    assert cache.get("any", indicator) is not None
+    connection = sqlite3.connect(path)
+    connection.execute("PRAGMA user_version = 0")
+    connection.close()
+    assert cache.get("any", indicator) is None
+
+
+async def test_shared_http_client_is_closed_with_the_server():
+    http_client = client(200, {})
+    server = create_server(AnalysisService([Clean()]), http_client=http_client)
+    async with server._mcp_server.lifespan(server._mcp_server):
+        assert not http_client.is_closed
+    assert http_client.is_closed

@@ -1,15 +1,16 @@
 """AlienVault OTX passive indicator lookup connector."""
 
 from datetime import datetime, timezone
+from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from ti_mcp.config import Settings
+from ti_mcp.config import OTXSettings
 from ti_mcp.connectors.base import error_result
 from ti_mcp.connectors.http import SourceError, request_json
-from ti_mcp.domain.timestamps import parse_timestamp
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceResult, SourceStatus
+from ti_mcp.domain.timestamps import parse_timestamp
 
 _BENIGN_VALIDATION_SOURCES = {"whitelist", "false_positive"}
 
@@ -17,13 +18,13 @@ _BENIGN_VALIDATION_SOURCES = {"whitelist", "false_positive"}
 class OTXConnector:
     name = "alienvault_otx"
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient) -> None:
+    def __init__(self, settings: OTXSettings, client: httpx.AsyncClient) -> None:
         self._settings = settings
         self._client = client
 
     async def lookup(self, indicator: Indicator) -> SourceResult:
         retrieved_at = datetime.now(timezone.utc)
-        if not self._settings.otx_api_key:
+        if not self._settings.api_key:
             return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
 
         type_path = {
@@ -34,7 +35,7 @@ class OTXConnector:
             IndicatorType.SHA256: "file",
         }[indicator.type]
         endpoint = (
-            f"{self._settings.otx_base_url}/indicators/{type_path}/"
+            f"{self._settings.base_url}/indicators/{type_path}/"
             f"{quote(indicator.value, safe='')}/general"
         )
         try:
@@ -42,11 +43,11 @@ class OTXConnector:
                 self._client,
                 "GET",
                 endpoint,
-                headers={"X-OTX-API-KEY": self._settings.otx_api_key},
-                timeout=self._settings.otx_timeout_seconds,
+                headers={"X-OTX-API-KEY": self._settings.api_key},
+                timeout=self._settings.timeout_seconds,
             )
         except SourceError as exc:
-            return error_result(self.name, retrieved_at, exc.code)
+            return error_result(self.name, retrieved_at, exc.code, exc.retry_after_seconds)
         if payload is None:
             return SourceResult(
                 name=self.name,
@@ -56,7 +57,7 @@ class OTXConnector:
             )
         return self._map_response(payload, retrieved_at)
 
-    def _map_response(self, payload: dict, retrieved_at: datetime) -> SourceResult:
+    def _map_response(self, payload: dict[str, Any], retrieved_at: datetime) -> SourceResult:
         pulse_info = payload.get("pulse_info")
         if not isinstance(pulse_info, dict):
             return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
@@ -100,7 +101,7 @@ class OTXConnector:
         )
 
     @staticmethod
-    def _is_whitelisted(payload: dict) -> bool:
+    def _is_whitelisted(payload: dict[str, Any]) -> bool:
         validation = payload.get("validation")
         if not isinstance(validation, list):
             return False
