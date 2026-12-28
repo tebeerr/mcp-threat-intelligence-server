@@ -23,12 +23,13 @@ indicator directly.
 
 | Component | Status |
 | --- | --- |
-| MCP server and the 5 tools | Run over stdio |
+| MCP server and the 9 tools | Run over stdio |
 | ATT&CK sync and lookups | Run against the real MITRE bundle |
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
 | VirusTotal connector | Mapping checked on live responses for a benign IP and the EICAR test file |
-| Wazuh connector and IOC extraction | Tested with mocks, not yet against a real Wazuh indexer |
+| InternetDB and Tor exit list | Tested with mocks based on public documentation, not yet on live responses |
+| Wazuh connector and IOC extraction | Tested with mocks. The sighting, grouping and triage queries also ran on OpenSearch 2.19 with the Wazuh 4.9 template and sample alerts, not yet against a real Wazuh indexer |
 | Wazuh lab | Setup guide only, not yet validated on real VMs |
 
 ## Architecture
@@ -39,7 +40,7 @@ flowchart TD
     claude <-->|MCP over stdio| protocol
 
     subgraph server [ti-mcp: local Python process]
-        protocol[Protocol layer<br/>server.py: 5 tools, structured errors]
+        protocol[Protocol layer<br/>server.py: 9 tools, structured errors]
         protocol --> domain[Domain layer<br/>validation, extraction, orchestration,<br/>correlation, risk, report]
         domain --> connectors[Connectors]
         connectors --> cache[(SQLite cache)]
@@ -49,6 +50,8 @@ flowchart TD
     connectors -->|HTTPS, validated IOC only| otx[AlienVault OTX]
     connectors -->|HTTPS, validated IOC only| urlhaus[URLhaus]
     connectors -->|HTTPS GET, validated IOC only| vt[VirusTotal]
+    connectors -->|HTTPS GET, validated IPv4 only| idb[Shodan InternetDB]
+    connectors -->|HTTPS, list download, no IOC sent| tor[Tor exit list]
     connectors -->|HTTPS, _search only| indexer
 
     subgraph lab [Isolated Wazuh lab]
@@ -91,12 +94,48 @@ What happens when Claude calls `analyze_alert`:
 | `analyze_indicator` | `value` | Full report for one IOC: sources, correlation, risk, uncertainty |
 | `lookup_indicator` | `value`, `sources` (optional) | Per-source facts only, with no risk judgement |
 | `get_attack_technique` | `technique_id` | ATT&CK technique from the local STIX data, such as `T1059.001` |
+| `get_attack_software` | `name` | ATT&CK malware or tool by name, alias or id, such as `Emotet`, with its known techniques |
 | `list_wazuh_alerts` | `limit` (1-100, default 20), `min_level` (0-16, default 3), `since_hours` (1-720, default 24) | Recent alerts, newest first, without raw logs |
-| `analyze_alert` | `alert_id` | IOCs of one alert, enriched, with ATT&CK techniques and overall risk |
+| `analyze_alert` | `alert_id` | IOCs of one alert, enriched, with ATT&CK techniques, malware families and overall risk |
+| `find_ioc_sightings` | `value`, `since_hours` (1-720, default 168) | Wazuh alerts that contain an IOC, counted per agent |
+| `group_alerts` | `since_hours` (1-720, default 24), `window_minutes` (1-1440, default 60), `min_level` (0-16, default 3) | Recent alerts grouped into incidents |
+| `triage_alerts` | `since_hours` (1-720, default 24), `top_n` (1-10, default 5), `min_level` (0-16, default 7) | The most severe recent alerts, analyzed and ranked by risk |
 
 Supported IOC types: IPv4, IPv6, domain, HTTP(S) URL and SHA-256.
 
-Source names for `lookup_indicator` are `alienvault_otx`, `urlhaus` and `virustotal`.
+Source names for `lookup_indicator` are `alienvault_otx`, `urlhaus` and `virustotal`, plus
+`shodan_internetdb` and `tor_exit_list` for IP addresses.
+
+### IP context
+
+Reports on an IP address have a `context` list, from two sources that need no key:
+
+- **`shodan_internetdb`:** open ports, hostnames and possible CVEs, from Shodan's weekly scan data. CVEs
+  can be inferred from software versions, so they are not proof of a vulnerability. IPv4 only.
+- **`tor_exit_list`:** whether the address is a current Tor exit. The whole list is downloaded, so the
+  address is not sent to the Tor Project.
+
+Context is never a verdict. It stays out of the correlation, the risk, the uncertainty and the `status` of
+`analyze_indicator`, even when a context source fails.
+
+InternetDB is free for non-commercial use. Set `INTERNETDB_ENABLED=false` if that does not fit yours.
+
+### Correlation across alerts
+
+- **Sightings.** An alert counts when its extracted IOCs include exactly the searched value. A domain is
+  found in dedicated fields only, not in raw logs or inside URLs.
+- **Incidents.** Two alerts are linked when they are at most `window_minutes` apart and share an external
+  IOC, or the same agent and ATT&CK technique. The same agent alone does not link alerts. A shared
+  harmless IOC, such as a public DNS server, does.
+- **Triage.** The `top_n` alerts are chosen by Wazuh level, then date. They are ranked by risk, then lower
+  uncertainty, then Wazuh level.
+- **Malware families.** In `analyze_alert`, a tag from a source that reported a detection is matched to
+  ATT&CK malware by exact name or alias. The report shows which of its known techniques are also in the
+  alert. Tags under 4 characters are ignored, because `ps1` is also a malware name. This never changes
+  the risk.
+
+`find_ioc_sightings` and `group_alerts` query only the Wazuh indexer. They read the newest 500 alerts and
+set `truncated: true` when there can be more.
 
 ### Example report
 
@@ -149,6 +188,7 @@ Messages never include provider responses or exception text.
 | `SOURCE_UNAVAILABLE` | A source failed, or Wazuh or ATT&CK is not configured |
 | `ALERT_NOT_FOUND` | No Wazuh alert has this id |
 | `TECHNIQUE_NOT_FOUND` | No ATT&CK technique has this id |
+| `SOFTWARE_NOT_FOUND` | No ATT&CK malware or tool has this name, alias or id |
 | `INTERNAL_ERROR` | Unexpected failure, with details only in the server logs |
 
 ## Risk model
@@ -259,6 +299,9 @@ IOC analysis works without it.
 - *Analyze the domain threat.example.*
 - *List the Wazuh alerts of the last 24 hours at level 7 or above, then analyze the most severe one.*
 - *What is ATT&CK technique T1059.001?*
+- *Which machines have seen 198.51.100.23 this week?*
+- *Group the alerts of the last 24 hours into incidents.*
+- *Triage today's 5 most severe alerts.*
 
 ## Configuration
 
@@ -277,6 +320,13 @@ Settings are read from the process environment, then from `.env`. The process en
 | `VIRUSTOTAL_TIMEOUT_SECONDS` | `10` | VirusTotal HTTP timeout |
 | `VIRUSTOTAL_MALICIOUS_THRESHOLD` | `3` | Malicious engine count that makes VirusTotal a positive source |
 | `VIRUSTOTAL_REQUESTS_PER_MINUTE` | `4` | Local quota guard; excess lookups return `SOURCE_RATE_LIMITED`. `0` disables it |
+| `INTERNETDB_ENABLED` | `true` | Look up IPv4 addresses in Shodan InternetDB |
+| `INTERNETDB_BASE_URL` | `https://internetdb.shodan.io` | InternetDB endpoint, HTTPS only |
+| `INTERNETDB_TIMEOUT_SECONDS` | `10` | InternetDB HTTP timeout |
+| `TOR_EXIT_LIST_ENABLED` | `true` | Check IP addresses against the Tor exit list |
+| `TOR_EXIT_LIST_URL` | `https://check.torproject.org/torbulkexitlist` | Exit list, HTTPS only |
+| `TOR_EXIT_LIST_TIMEOUT_SECONDS` | `10` | Exit list HTTP timeout |
+| `TOR_EXIT_LIST_TTL_SECONDS` | `3600` | How long one download of the list is used |
 | `SOURCE_TIMEOUT_SECONDS` | `15` | Hard limit on one source lookup |
 | `WAZUH_INDEXER_URL` | none | Indexer URL, such as `https://192.168.56.10:9200`, HTTPS only |
 | `WAZUH_USERNAME` | none | Read-only indexer account |
@@ -314,7 +364,9 @@ ti_mcp/
 │   ├── validation.py     IOC typing and rejection of internal values
 │   ├── extraction.py     IOC extraction from Wazuh alerts
 │   ├── analysis.py       Parallel source lookups and per-IOC reports
-│   ├── alerts.py         Alert listing and alert-level analysis
+│   ├── alerts.py         Alert listing, alert-level analysis and triage
+│   ├── hunting.py        IOC sightings and alert grouping
+│   ├── incidents.py      Rules that link alerts into incidents
 │   ├── correlation.py    Normalization, deduplication, conflict detection
 │   └── risk.py           Rules R1 to R4 and uncertainty
 ├── connectors/
@@ -323,6 +375,8 @@ ti_mcp/
 │   ├── otx.py            AlienVault OTX
 │   ├── urlhaus.py        URLhaus
 │   ├── virustotal.py     VirusTotal API v3, read-only
+│   ├── internetdb.py     Shodan InternetDB, IP context
+│   ├── tor.py            Tor exit list, IP context
 │   ├── attack.py         ATT&CK catalog from local STIX data
 │   └── wazuh.py          Wazuh indexer, read-only
 └── storage/
@@ -370,8 +424,12 @@ After changing a dependency in `pyproject.toml`, run `uv lock`.
 - Validate the connectors against a real Wazuh lab and a real URLhaus key
 - MD5 and SHA-1 indicators
 - Lab extension: web server and domain controller
-- Grouping alerts into incidents
-- Keyless sources: CISA KEV, EPSS, InternetDB, NVD
-- Reputation sources: AbuseIPDB, GreyNoise
+- Local history of past verdicts, to answer "is this new here?"
+- Domain age, network owner and country as context
+- Explainable 0-100 score and rules R5 to R7
+- Analyst feedback: false positives and allowlist, confirmed by a human
+- Keyless vulnerability sources: CISA KEV, EPSS, NVD
+- Sources that need a key: ThreatFox, MalwareBazaar, AbuseIPDB, GreyNoise, and VirusTotal pivoting
+- Export to STIX 2.1, MISP or TheHive, approved by a human
 - PostgreSQL storage, and an authenticated HTTP transport if needed
 - SOC integration, with actions validated by a human

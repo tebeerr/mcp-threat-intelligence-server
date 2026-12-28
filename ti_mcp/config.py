@@ -61,6 +61,15 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
+def _flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in {"true", "false", "1", "0"}:
+        raise ValueError(f"{name} must be true or false")
+    return raw in {"true", "1"}
+
+
 def _optional_https_url(name: str) -> str | None:
     value = os.getenv(name, "").strip().rstrip("/")
     if value and not value.startswith("https://"):
@@ -132,6 +141,39 @@ class VirusTotalSettings:
 
 
 @dataclass(frozen=True)
+class InternetDBSettings:
+    enabled: bool = True
+    base_url: str = "https://internetdb.shodan.io"
+    timeout_seconds: float = 10.0
+
+    @classmethod
+    def from_env(cls) -> "InternetDBSettings":
+        return cls(
+            enabled=_flag("INTERNETDB_ENABLED", cls.enabled),
+            base_url=_https_url("INTERNETDB_BASE_URL", cls.base_url),
+            timeout_seconds=_positive_float("INTERNETDB_TIMEOUT_SECONDS", cls.timeout_seconds),
+        )
+
+
+@dataclass(frozen=True)
+class TorSettings:
+    enabled: bool = True
+    list_url: str = "https://check.torproject.org/torbulkexitlist"
+    timeout_seconds: float = 10.0
+    # How long one download of the exit list is used before a new one.
+    ttl_seconds: int = 3600
+
+    @classmethod
+    def from_env(cls) -> "TorSettings":
+        return cls(
+            enabled=_flag("TOR_EXIT_LIST_ENABLED", cls.enabled),
+            list_url=_https_url("TOR_EXIT_LIST_URL", cls.list_url),
+            timeout_seconds=_positive_float("TOR_EXIT_LIST_TIMEOUT_SECONDS", cls.timeout_seconds),
+            ttl_seconds=_positive_int("TOR_EXIT_LIST_TTL_SECONDS", cls.ttl_seconds),
+        )
+
+
+@dataclass(frozen=True)
 class WazuhSettings:
     indexer_url: str | None = None
     username: str | None = None
@@ -159,6 +201,8 @@ class Settings:
     otx: OTXSettings = field(default_factory=OTXSettings)
     urlhaus: URLhausSettings = field(default_factory=URLhausSettings)
     virustotal: VirusTotalSettings = field(default_factory=VirusTotalSettings)
+    internetdb: InternetDBSettings = field(default_factory=InternetDBSettings)
+    tor: TorSettings = field(default_factory=TorSettings)
     wazuh: WazuhSettings = field(default_factory=WazuhSettings)
     source_timeout_seconds: float = 15.0
     max_indicator_length: int = 2048
@@ -175,6 +219,8 @@ class Settings:
             otx=OTXSettings.from_env(),
             urlhaus=URLhausSettings.from_env(),
             virustotal=VirusTotalSettings.from_env(),
+            internetdb=InternetDBSettings.from_env(),
+            tor=TorSettings.from_env(),
             wazuh=WazuhSettings.from_env(),
             source_timeout_seconds=_positive_float(
                 "SOURCE_TIMEOUT_SECONDS", cls.source_timeout_seconds

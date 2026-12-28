@@ -13,10 +13,49 @@ import httpx
 
 from ti_mcp.config import WazuhSettings
 from ti_mcp.domain.errors import ServiceError
-from ti_mcp.domain.models import ErrorCode
+from ti_mcp.domain.extraction import (
+    EVIDENCE_FIELDS,
+    FREE_TEXT_FIELDS,
+    STRUCTURED_FIELDS,
+    SYSMON_HASHES_FIELD,
+)
+from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType
 
 # Listing never needs raw logs: they stay out of the response, and out of the LLM.
 _SUMMARY_FIELDS = ["id", "timestamp", "rule", "agent.id", "agent.name"]
+
+
+_NEWEST_FIRST: dict[str, Any] = {"timestamp": {"order": "desc"}}
+
+
+def _recent(min_level: int, since_hours: int) -> list[dict[str, Any]]:
+    return [
+        {"range": {"rule.level": {"gte": min_level}}},
+        {"range": {"timestamp": {"gte": f"now-{since_hours}h"}}},
+    ]
+
+
+def _indicator_clauses(indicator: Indicator) -> list[dict[str, Any]]:
+    """Broad match: Wazuh maps every string to `keyword`, except the `full_log` text."""
+    value = indicator.value
+    escaped = "".join(f"\\{char}" if char in "\\*?" else char for char in value)
+    clauses: list[dict[str, Any]] = []
+    for field in STRUCTURED_FIELDS:
+        if indicator.type in (IndicatorType.IPV4, IndicatorType.IPV6):
+            clauses.append({"term": {field: {"value": value}}})
+        elif indicator.type == IndicatorType.URL:
+            # A stored URL can carry a query string, which extraction removes.
+            clauses.append({"prefix": {field: {"value": value, "case_insensitive": True}}})
+        else:
+            clauses.append({"term": {field: {"value": value, "case_insensitive": True}}})
+    for field in (SYSMON_HASHES_FIELD, *FREE_TEXT_FIELDS):
+        if field == "full_log":
+            clauses.append({"match_phrase": {field: value}})
+        else:
+            clauses.append(
+                {"wildcard": {field: {"value": f"*{escaped}*", "case_insensitive": True}}}
+            )
+    return clauses
 
 
 class WazuhIndexerConnector:
@@ -31,14 +70,36 @@ class WazuhIndexerConnector:
     ) -> list[dict[str, Any]]:
         return await self._search({
             "size": limit,
-            "sort": [{"timestamp": {"order": "desc"}}],
+            "sort": [_NEWEST_FIRST],
             "_source": _SUMMARY_FIELDS,
+            "query": {"bool": {"filter": _recent(min_level, since_hours)}},
+        })
+
+    async def recent_evidence(
+        self, limit: int, min_level: int, since_hours: int, most_severe_first: bool = False
+    ) -> list[dict[str, Any]]:
+        severity: list[dict[str, Any]] = (
+            [{"rule.level": {"order": "desc"}}] if most_severe_first else []
+        )
+        return await self._search({
+            "size": limit,
+            "sort": [*severity, _NEWEST_FIRST],
+            "_source": [*_SUMMARY_FIELDS, *EVIDENCE_FIELDS],
+            "query": {"bool": {"filter": _recent(min_level, since_hours)}},
+        })
+
+    async def search_indicator(
+        self, indicator: Indicator, limit: int, since_hours: int
+    ) -> list[dict[str, Any]]:
+        return await self._search({
+            "size": limit,
+            "sort": [_NEWEST_FIRST],
+            "_source": [*_SUMMARY_FIELDS, *EVIDENCE_FIELDS],
             "query": {
                 "bool": {
-                    "filter": [
-                        {"range": {"rule.level": {"gte": min_level}}},
-                        {"range": {"timestamp": {"gte": f"now-{since_hours}h"}}},
-                    ]
+                    "filter": _recent(0, since_hours),
+                    "should": _indicator_clauses(indicator),
+                    "minimum_should_match": 1,
                 }
             },
         })

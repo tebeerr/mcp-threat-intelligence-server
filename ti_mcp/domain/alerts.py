@@ -14,8 +14,12 @@ from ti_mcp.domain.models import (
     AlertSummary,
     AttackTechnique,
     ExtractedIndicator,
+    FamilyMatch,
     Risk,
     RiskLevel,
+    TriageIndicator,
+    TriageItem,
+    TriageReport,
 )
 from ti_mcp.domain.ports import AlertSource, TechniqueCatalog
 from ti_mcp.domain.timestamps import parse_timestamp
@@ -27,6 +31,8 @@ from ti_mcp.domain.validation import (
 
 _ALERT_SOURCE_NAME = "wazuh_indexer"
 _TEXT_LIMIT = 300
+# Shorter tags are ambiguous: `ps1` is a script type and also a name in ATT&CK.
+_MIN_FAMILY_TAG_LENGTH = 4
 # An unanswered question outranks a clean result: it must not read as "low".
 _RISK_ORDER = {
     RiskLevel.LOW: 0,
@@ -88,7 +94,55 @@ class AlertAnalysisService:
         )
 
     async def analyze_alert(self, alert_id: str) -> AlertReport:
-        raw = await self._alerts.get_alert(validate_alert_id(alert_id))
+        return await self._analyze(await self._alerts.get_alert(validate_alert_id(alert_id)))
+
+    async def triage(self, since_hours: int, top_n: int, min_level: int) -> TriageReport:
+        """Analyze the most severe recent alerts, then rank them by assessed risk."""
+        raw = await self._alerts.recent_evidence(
+            top_n, min_level, since_hours, most_severe_first=True
+        )
+        # One at a time: alerts that share an indicator then reuse the cached answer.
+        reports = [await self._analyze(alert) for alert in raw]
+        ranked = sorted(reports, key=_triage_order)
+        items = [
+            TriageItem(
+                rank=rank,
+                alert=report.alert,
+                risk=report.risk,
+                uncertainty=_alert_uncertainty(report),
+                indicators=[
+                    TriageIndicator(
+                        indicator=item.report.indicator,
+                        risk=item.report.risk.level,
+                        rule=item.report.risk.rule,
+                    )
+                    for item in report.indicators
+                ],
+                not_analyzed=report.not_analyzed,
+            )
+            for rank, report in enumerate(ranked, start=1)
+        ]
+        results = [
+            source
+            for report in reports
+            for item in report.indicators
+            for source in item.report.sources
+        ]
+        return TriageReport(
+            status="partial" if any(report.status != "ok" for report in reports) else "ok",
+            since_hours=since_hours,
+            retrieved_at=datetime.now(timezone.utc),
+            alerts=items,
+            summary=f"{len(items)} alert(s) analyzed and ranked." + retry_hint(results),
+            limits=[
+                f"At most {top_n} alert(s) analyzed, chosen by Wazuh level then date: "
+                "other alerts may exist",
+                "Ranked by risk, then lower uncertainty, then Wazuh level",
+                *_LIMITS,
+            ],
+        )
+
+    async def _analyze(self, raw: dict[str, Any]) -> AlertReport:
         summary = summarize_alert(raw)
         extracted, discarded = extract_indicators(raw, self._internal_domains)
         selected = extracted[: self._max_indicators]
@@ -103,6 +157,7 @@ class AlertAnalysisService:
 
         indicators = list(await asyncio.gather(*(analyze(item) for item in selected)))
         techniques, unresolved = await self._resolve_techniques(summary.mitre_ids)
+        families = await self._match_families(indicators, summary.mitre_ids)
         risk = self._overall_risk(indicators, not_analyzed)
         partial = (
             not_analyzed > 0
@@ -117,6 +172,7 @@ class AlertAnalysisService:
             not_analyzed=not_analyzed,
             techniques=techniques,
             unresolved_techniques=unresolved,
+            malware_families=families,
             risk=risk,
             summary=(
                 f"Alert {summary.id}: {len(indicators)} indicator(s) analyzed, "
@@ -145,6 +201,42 @@ class AlertAnalysisService:
                 resolved.append(technique)
         return resolved, unresolved
 
+    async def _match_families(
+        self, indicators: list[AlertIndicatorReport], alert_techniques: list[str]
+    ) -> list[FamilyMatch]:
+        """Name the ATT&CK malware behind the tags of sources that reported a detection."""
+        if self._catalog is None:
+            return []
+        tags = {
+            tag
+            for item in indicators
+            for source in item.report.sources
+            if source.is_malicious or source.suspicious
+            for tag in source.tags
+            if len(tag) >= _MIN_FAMILY_TAG_LENGTH
+        }
+        matches: dict[str, FamilyMatch] = {}
+        for tag in sorted(tags):
+            try:
+                software = await self._catalog.find_software(tag)
+            except ServiceError:
+                return []
+            # ATT&CK tools include `cmd`, `net` and `ping`: as tags, those are not families.
+            if software is None or software.type != "malware":
+                continue
+            known = [technique.id for technique in software.techniques]
+            matches.setdefault(software.id, FamilyMatch(
+                tag=tag,
+                software_id=software.id,
+                software_name=software.name,
+                known_techniques=len(known),
+                techniques_also_in_alert=[
+                    technique for technique in alert_techniques
+                    if any(_same_technique(technique, other) for other in known)
+                ],
+            ))
+        return list(matches.values())
+
     @staticmethod
     def _overall_risk(indicators: list[AlertIndicatorReport], not_analyzed: int) -> Risk:
         if not indicators:
@@ -166,6 +258,29 @@ class AlertAnalysisService:
             explanation=f"Highest risk among the indicators, from {worst.indicator.value}: "
             f"{worst.risk.explanation}",
         )
+
+
+def _same_technique(first: str, second: str) -> bool:
+    """T1059 and T1059.001 match; T1059.001 and T1059.003 do not."""
+    return first == second or first.startswith(f"{second}.") or second.startswith(f"{first}.")
+
+
+def _alert_uncertainty(report: AlertReport) -> str:
+    uncertain = (
+        not report.indicators
+        or report.not_analyzed > 0
+        or any(item.report.uncertainty.level != "low" for item in report.indicators)
+    )
+    return "elevated" if uncertain else "low"
+
+
+def _triage_order(report: AlertReport) -> tuple[int, bool, int, str]:
+    return (
+        -_RISK_ORDER[report.risk.level],
+        _alert_uncertainty(report) != "low",
+        -(report.alert.rule_level or 0),
+        report.alert.id,
+    )
 
 
 def _as_dict(value: object) -> dict[str, Any]:

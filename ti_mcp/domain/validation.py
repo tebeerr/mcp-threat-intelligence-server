@@ -153,6 +153,15 @@ def validate_technique_id(value: str) -> str:
     return candidate
 
 
+def validate_software_name(value: str) -> str:
+    candidate = value.strip() if isinstance(value, str) else ""
+    if not 1 <= len(candidate) <= 100 or not candidate.isprintable():
+        raise IndicatorValidationError(
+            "INVALID_INPUT", "Software must be a name such as Emotet or an id such as S0367"
+        )
+    return candidate
+
+
 def validate_alert_id(value: str) -> str:
     if not isinstance(value, str) or not _ALERT_ID.fullmatch(value):
         raise IndicatorValidationError("INVALID_INPUT", "Alert id format is invalid")
