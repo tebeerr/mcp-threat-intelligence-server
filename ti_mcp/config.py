@@ -208,6 +208,10 @@ class Settings:
     max_indicator_length: int = 2048
     max_alert_indicators: int = 10
     internal_domains: frozenset[str] = frozenset()
+    # Agent names or ids, lower case.
+    critical_agents: frozenset[str] = frozenset()
+    history_enabled: bool = True
+    history_path: Path = _DEFAULT_DATA_DIR / "history.sqlite3"
     cache_path: Path = _DEFAULT_DATA_DIR / "cache.sqlite3"
     cache_ttl_seconds: int = 3600
     attack_stix_path: Path = _DEFAULT_DATA_DIR / "enterprise-attack.json"
@@ -230,6 +234,15 @@ class Settings:
                 domain.strip(" .").lower()
                 for domain in os.getenv("INTERNAL_DOMAINS", "").split(",")
                 if domain.strip(" .")
+            ),
+            critical_agents=frozenset(
+                agent.strip().casefold()
+                for agent in os.getenv("CRITICAL_AGENTS", "").split(",")
+                if agent.strip()
+            ),
+            history_enabled=_flag("HISTORY_ENABLED", cls.history_enabled),
+            history_path=Path(
+                os.getenv("HISTORY_DB_PATH", "").strip() or data_dir / "history.sqlite3"
             ),
             cache_path=Path(os.getenv("CACHE_DB_PATH", "").strip() or data_dir / "cache.sqlite3"),
             cache_ttl_seconds=_non_negative_int("CACHE_TTL_SECONDS", cls.cache_ttl_seconds),

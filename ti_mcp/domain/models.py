@@ -91,12 +91,73 @@ class Correlation(BaseModel):
     conflicts: list[str] = Field(default_factory=list)
 
 
+class RiskAdjustment(BaseModel):
+    """One step from the level of rules R1 to R4 to the final level."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule: str
+    from_level: RiskLevel
+    to_level: RiskLevel
+    explanation: str
+
+
 class Risk(BaseModel):
+    """`rule` and `explanation` give the starting level; `level` is after the adjustments."""
+
     model_config = ConfigDict(extra="forbid")
 
     level: RiskLevel
     rule: str
     explanation: str
+    adjustments: list[RiskAdjustment] = Field(default_factory=list)
+
+
+class ScoreContribution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    points: int
+    reason: str
+
+
+class Score(BaseModel):
+    """`value` is null when no source gave a verdict. The sum is kept within 0 and 100."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    value: int | None = Field(default=None, ge=0, le=100)
+    contributions: list[ScoreContribution] = Field(default_factory=list)
+
+
+class VerdictChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    changed_at: datetime
+    from_risk: RiskLevel
+    to_risk: RiskLevel
+
+
+class IndicatorHistory(BaseModel):
+    """Past analyses on this machine, the current one excluded."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_new: bool
+    first_analyzed: datetime | None = None
+    last_analyzed: datetime | None = None
+    times_analyzed: int = Field(default=0, ge=0)
+    alert_count: int = Field(default=0, ge=0)
+    last_risk: RiskLevel | None = None
+    verdict_changes: list[VerdictChange] = Field(default_factory=list)
+
+
+class HistoryReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    indicator: Indicator
+    history: IndicatorHistory
+    limits: list[str]
 
 
 class Uncertainty(BaseModel):
@@ -116,6 +177,9 @@ class Report(BaseModel):
     context: list[SourceResult] = Field(default_factory=list)
     correlation: Correlation
     risk: Risk
+    score: Score = Field(default_factory=Score)
+    machines_affected: int | None = Field(default=None, ge=0)
+    history: IndicatorHistory | None = None
     uncertainty: Uncertainty
     summary: str
     limits: list[str]
@@ -246,6 +310,7 @@ class AlertReport(BaseModel):
     unresolved_techniques: list[str]
     malware_families: list[FamilyMatch] = Field(default_factory=list)
     risk: Risk
+    score: Score = Field(default_factory=Score)
     summary: str
     limits: list[str]
 
@@ -324,6 +389,7 @@ class TriageItem(BaseModel):
     rank: int = Field(ge=1)
     alert: AlertSummary
     risk: Risk
+    score: int | None = Field(default=None, ge=0, le=100)
     uncertainty: str
     indicators: list[TriageIndicator]
     not_analyzed: int = Field(ge=0)

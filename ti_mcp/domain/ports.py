@@ -2,7 +2,14 @@
 
 from typing import Any, Protocol
 
-from ti_mcp.domain.models import AttackSoftware, AttackTechnique, Indicator, SourceResult
+from ti_mcp.domain.models import (
+    AttackSoftware,
+    AttackTechnique,
+    Indicator,
+    IndicatorHistory,
+    RiskLevel,
+    SourceResult,
+)
 
 
 class ThreatIntelConnector(Protocol):
@@ -41,3 +48,15 @@ class ResultCache(Protocol):
     def get(self, source: str, indicator: Indicator) -> SourceResult | None: ...
 
     def put(self, source: str, indicator: Indicator, result: SourceResult) -> None: ...
+
+
+class HistoryStore(Protocol):
+    def get(self, indicator: Indicator) -> IndicatorHistory | None: ...
+
+    def record(
+        self, indicator: Indicator, risk: RiskLevel, complete: bool, alert_id: str | None = None
+    ) -> IndicatorHistory | None: ...
+
+
+class MachineCounter(Protocol):
+    async def count_machines(self, indicator: Indicator) -> int: ...
