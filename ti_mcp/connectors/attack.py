@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
-from ti_mcp.connectors.base import parse_timestamp
+from ti_mcp.domain.timestamps import parse_timestamp
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.models import AttackTechnique, ErrorCode
 

@@ -160,7 +160,7 @@ async def test_unknown_indicator_404_is_not_an_outage():
     )
 
     assert result.status == SourceStatus.OK
-    assert result.is_malicious is False
+    assert result.is_malicious is None
 
 
 @pytest.mark.asyncio
@@ -191,7 +191,7 @@ async def test_missing_key_does_not_make_a_request():
         (httpx.Response(429, json={"error": {"code": "QuotaExceededError"}}),
          ErrorCode.SOURCE_RATE_LIMITED),
         (httpx.Response(401, text="provider details must not escape"),
-         ErrorCode.SOURCE_UNAVAILABLE),
+         ErrorCode.SOURCE_AUTH_FAILED),
         (httpx.Response(503), ErrorCode.SOURCE_UNAVAILABLE),
         (httpx.Response(200, text="not json"), ErrorCode.SOURCE_UNAVAILABLE),
         (httpx.Response(200, json={"data": []}), ErrorCode.SOURCE_UNAVAILABLE),

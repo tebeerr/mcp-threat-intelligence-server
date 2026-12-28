@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import traceback
 
 from dotenv import load_dotenv
 
@@ -91,6 +92,7 @@ class Settings:
     source_timeout_seconds: float = 15.0
     max_indicator_length: int = 2048
     max_alert_indicators: int = 10
+    internal_domains: frozenset[str] = frozenset()
     cache_path: Path = _DEFAULT_DATA_DIR / "cache.sqlite3"
     cache_ttl_seconds: int = 3600
     attack_stix_path: Path = _DEFAULT_DATA_DIR / "enterprise-attack.json"
@@ -127,8 +129,13 @@ class Settings:
             source_timeout_seconds=_positive_float(
                 "SOURCE_TIMEOUT_SECONDS", cls.source_timeout_seconds
             ),
-            max_alert_indicators=_non_negative_int(
+            max_alert_indicators=_positive_int(
                 "MAX_ALERT_INDICATORS", cls.max_alert_indicators
+            ),
+            internal_domains=frozenset(
+                domain.strip().strip(".").lower()
+                for domain in os.getenv("INTERNAL_DOMAINS", "").split(",")
+                if domain.strip(" .")
             ),
             cache_path=Path(os.getenv("CACHE_DB_PATH", "").strip() or data_dir / "cache.sqlite3"),
             cache_ttl_seconds=_non_negative_int("CACHE_TTL_SECONDS", cls.cache_ttl_seconds),
@@ -148,7 +155,7 @@ class Settings:
 
 class _JsonLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        event = {
+        event: dict[str, object] = {
             "ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             "level": record.levelname,
             "event": record.getMessage(),
@@ -156,6 +163,12 @@ class _JsonLogFormatter(logging.Formatter):
         for name in ("source", "status", "error_code", "from_cache", "duration_ms", "error_type"):
             if hasattr(record, name):
                 event[name] = getattr(record, name)
+        if record.exc_info and record.exc_info[2]:
+            # Locations only: exception text can hold request URLs.
+            event["trace"] = [
+                f"{Path(frame.filename).name}:{frame.lineno}"
+                for frame in traceback.extract_tb(record.exc_info[2])
+            ]
         return json.dumps(event, separators=(",", ":"))
 
 

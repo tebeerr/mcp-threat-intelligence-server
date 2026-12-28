@@ -3,7 +3,7 @@
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class IndicatorType(StrEnum):
@@ -25,6 +25,7 @@ class ErrorCode(StrEnum):
     SOURCE_TIMEOUT = "SOURCE_TIMEOUT"
     SOURCE_RATE_LIMITED = "SOURCE_RATE_LIMITED"
     SOURCE_UNAVAILABLE = "SOURCE_UNAVAILABLE"
+    SOURCE_AUTH_FAILED = "SOURCE_AUTH_FAILED"
     ALERT_NOT_FOUND = "ALERT_NOT_FOUND"
     TECHNIQUE_NOT_FOUND = "TECHNIQUE_NOT_FOUND"
     INTERNAL_ERROR = "INTERNAL_ERROR"
@@ -56,9 +57,17 @@ class SourceResult(BaseModel):
     source_confidence: float | None = None
     tags: list[str] = Field(default_factory=list)
     is_malicious: bool | None = None
+    suspicious: bool = False
     error_code: ErrorCode | None = None
     note: str | None = None
     from_cache: bool = False
+
+    @field_validator("tags")
+    @classmethod
+    def _bound_tags(cls, tags: list[str]) -> list[str]:
+        """Tags are third-party text: bound them for every source, in one place."""
+        cleaned = ("".join(c for c in tag if c.isprintable())[:100] for tag in tags[:25])
+        return [tag for tag in cleaned if tag.strip()]
 
 
 class Correlation(BaseModel):

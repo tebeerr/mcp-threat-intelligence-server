@@ -135,4 +135,4 @@ async def test_unknown_indicator_404_is_not_an_outage():
         )
 
     assert result.status == SourceStatus.OK
-    assert result.is_malicious is False
+    assert result.is_malicious is None

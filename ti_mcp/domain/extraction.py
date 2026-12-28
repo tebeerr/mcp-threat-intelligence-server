@@ -7,6 +7,7 @@ manager fields are never read: they describe the lab, not the threat.
 
 import re
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from ti_mcp.domain.models import DiscardedCandidate, ExtractedIndicator
 from ti_mcp.domain.validation import IndicatorValidationError, validate_indicator
@@ -42,6 +43,19 @@ _FREE_TEXT_PATTERNS = (
 )
 
 
+_BROWSER_VERSION = re.compile(r"\b(?:Chrome|CriOS|Edg|OPR|Version|Firefox|Safari)/[\d.]+")
+
+
+def _without_query(value: str) -> str:
+    """Query strings carry tokens and e-mails: they stay on this machine."""
+    if not value.lower().startswith(("http://", "https://")):
+        return value
+    try:
+        return urlunsplit(urlsplit(value)._replace(query="", fragment=""))
+    except ValueError:
+        return value
+
+
 def _field_values(alert: dict[str, Any], path: str) -> list[str]:
     current: Any = alert
     for key in path.split("."):
@@ -60,21 +74,23 @@ def _candidates(alert: dict[str, Any]) -> list[tuple[str, str]]:
         found.extend((_SYSMON_HASHES_FIELD, sha256) for sha256 in _SYSMON_SHA256.findall(value))
     for field in _FREE_TEXT_FIELDS:
         for value in _field_values(alert, field):
-            text = value[:_FREE_TEXT_LIMIT]
+            text = _BROWSER_VERSION.sub("", value[:_FREE_TEXT_LIMIT])
             for pattern in _FREE_TEXT_PATTERNS:
                 found.extend((field, match.rstrip(".,;:")) for match in pattern.findall(text))
     return found
 
 
 def extract_indicators(
-    alert: dict[str, Any],
+    alert: dict[str, Any], internal_domains: frozenset[str] = frozenset()
 ) -> tuple[list[ExtractedIndicator], list[DiscardedCandidate]]:
     """Return unique valid IOCs, structured fields first, and the discarded candidates."""
     extracted: dict[tuple[str, str], ExtractedIndicator] = {}
     discarded: dict[tuple[str, str], DiscardedCandidate] = {}
     for field, value in _candidates(alert):
         try:
-            indicator = validate_indicator(value)
+            indicator = validate_indicator(
+                _without_query(value), internal_domains=internal_domains
+            )
         except IndicatorValidationError as exc:
             discarded.setdefault((field, str(exc)), DiscardedCandidate(field=field, reason=str(exc)))
             continue

@@ -49,11 +49,14 @@ def _is_domain(value: str) -> bool:
     )
 
 
-def _is_internal_domain(value: str) -> bool:
-    return value.rstrip(".").rsplit(".", 1)[-1].lower() in _INTERNAL_TLDS
+def _is_internal_domain(value: str, internal_domains: frozenset[str]) -> bool:
+    name = value.rstrip(".").lower()
+    return name.rsplit(".", 1)[-1] in _INTERNAL_TLDS or any(
+        name == domain or name.endswith(f".{domain}") for domain in internal_domains
+    )
 
 
-def _validate_url(value: str) -> str:
+def _validate_url(value: str, internal_domains: frozenset[str]) -> str:
     try:
         parsed = urlsplit(value)
         hostname = parsed.hostname
@@ -75,7 +78,7 @@ def _validate_url(value: str) -> str:
     except ValueError:
         if not _is_domain(hostname):
             raise IndicatorValidationError("INVALID_INPUT", "Invalid URL hostname")
-        if _is_internal_domain(hostname):
+        if _is_internal_domain(hostname, internal_domains):
             raise IndicatorValidationError("INVALID_INPUT", "Internal URL targets are not allowed")
     else:
         if not _is_shareable_address(address):
@@ -87,7 +90,9 @@ def _validate_url(value: str) -> str:
     return urlunsplit(parsed._replace(scheme=parsed.scheme.lower(), netloc=parsed.netloc.lower()))
 
 
-def validate_indicator(value: str, max_length: int = 2048) -> Indicator:
+def validate_indicator(
+    value: str, max_length: int = 2048, internal_domains: frozenset[str] = frozenset()
+) -> Indicator:
     if not isinstance(value, str) or not value or value != value.strip():
         raise IndicatorValidationError("INVALID_INPUT", "Indicator must be a non-empty string")
     if len(value) > max_length:
@@ -111,7 +116,7 @@ def validate_indicator(value: str, max_length: int = 2048) -> Indicator:
         return Indicator(type=IndicatorType.SHA256, value=value.lower())
 
     if value.lower().startswith(("http://", "https://")):
-        return Indicator(type=IndicatorType.URL, value=_validate_url(value))
+        return Indicator(type=IndicatorType.URL, value=_validate_url(value, internal_domains))
 
     if "://" in value:
         raise IndicatorValidationError("INVALID_INPUT", "Only HTTP and HTTPS URLs are allowed")
@@ -122,7 +127,7 @@ def validate_indicator(value: str, max_length: int = 2048) -> Indicator:
         )
 
     if _is_domain(value):
-        if _is_internal_domain(value):
+        if _is_internal_domain(value, internal_domains):
             raise IndicatorValidationError("INVALID_INPUT", "Internal domains are not allowed")
         return Indicator(type=IndicatorType.DOMAIN, value=value.rstrip(".").lower())
 

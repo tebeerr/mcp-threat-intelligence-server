@@ -3,12 +3,12 @@
 import logging
 from typing import Annotated, Awaitable, TypeVar
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from ti_mcp.config import Settings, configure_logging, load_env_file
 from ti_mcp.connectors.attack import AttackCatalog
-from ti_mcp.connectors.base import TechniqueCatalog, ThreatIntelConnector
 from ti_mcp.connectors.otx import OTXConnector
 from ti_mcp.connectors.urlhaus import URLhausConnector
 from ti_mcp.connectors.virustotal import VirusTotalConnector
@@ -26,6 +26,7 @@ from ti_mcp.domain.models import (
     ToolErrorDetail,
     ToolErrorResponse,
 )
+from ti_mcp.domain.ports import TechniqueCatalog, ThreatIntelConnector
 from ti_mcp.domain.validation import IndicatorValidationError, validate_technique_id
 from ti_mcp.storage.cache import CachedConnector, SQLiteCache
 
@@ -110,26 +111,36 @@ def create_server(
     return server
 
 
-def build_connectors(settings: Settings) -> list[ThreatIntelConnector]:
-    connectors: list[ThreatIntelConnector] = [
-        OTXConnector(settings),
-        URLhausConnector(settings),
-        VirusTotalConnector(settings),
+def build_connectors(
+    settings: Settings, client: httpx.AsyncClient
+) -> tuple[list[ThreatIntelConnector], tuple[str, ...]]:
+    """Return the configured connectors, then the names of the unconfigured ones."""
+    registry: list[tuple[str | None, ThreatIntelConnector]] = [
+        (settings.otx_api_key, OTXConnector(settings, client)),
+        (settings.urlhaus_auth_key, URLhausConnector(settings, client)),
+        (settings.virustotal_api_key, VirusTotalConnector(settings, client)),
     ]
+    connectors = [connector for key, connector in registry if key]
+    not_configured = tuple(connector.name for key, connector in registry if not key)
     if settings.cache_ttl_seconds == 0:
-        return connectors
+        return connectors, not_configured
     cache = SQLiteCache(settings.cache_path, settings.cache_ttl_seconds)
-    return [CachedConnector(connector, cache) for connector in connectors]
+    return [CachedConnector(connector, cache) for connector in connectors], not_configured
 
 
 def main() -> None:
     load_env_file()
     configure_logging()
     settings = Settings.from_env()
+    connectors, not_configured = build_connectors(
+        settings, httpx.AsyncClient(follow_redirects=False)
+    )
     service = AnalysisService(
-        connectors=build_connectors(settings),
+        connectors=connectors,
         max_indicator_length=settings.max_indicator_length,
         source_timeout_seconds=settings.source_timeout_seconds,
+        internal_domains=settings.internal_domains,
+        not_configured=not_configured,
     )
     catalog = AttackCatalog(settings.attack_stix_path)
     alerts = AlertAnalysisService(
@@ -137,6 +148,7 @@ def main() -> None:
         analysis=service,
         catalog=catalog,
         max_indicators=settings.max_alert_indicators,
+        internal_domains=settings.internal_domains,
     )
     create_server(service, alerts, catalog).run(transport="stdio")
 

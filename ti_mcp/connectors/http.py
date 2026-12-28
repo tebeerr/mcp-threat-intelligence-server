@@ -1,0 +1,36 @@
+"""Shared HTTP handling: one place maps transport failures to error codes."""
+
+from typing import Any
+
+import httpx
+
+from ti_mcp.domain.models import ErrorCode
+
+
+class SourceError(Exception):
+    def __init__(self, code: ErrorCode) -> None:
+        super().__init__(code.value)
+        self.code = code
+
+
+async def request_json(
+    client: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+) -> dict[str, Any] | None:
+    """Return the JSON object, or None on 404. Raise SourceError otherwise."""
+    try:
+        response = await client.request(method, url, **kwargs)
+        if response.status_code == 404:
+            return None
+        if response.status_code == 429:
+            raise SourceError(ErrorCode.SOURCE_RATE_LIMITED)
+        if response.status_code in (401, 403):
+            raise SourceError(ErrorCode.SOURCE_AUTH_FAILED)
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.TimeoutException as exc:
+        raise SourceError(ErrorCode.SOURCE_TIMEOUT) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise SourceError(ErrorCode.SOURCE_UNAVAILABLE) from exc
+    if not isinstance(payload, dict):
+        raise SourceError(ErrorCode.SOURCE_UNAVAILABLE)
+    return payload

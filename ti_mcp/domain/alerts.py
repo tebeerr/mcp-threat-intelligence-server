@@ -4,7 +4,6 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
-from ti_mcp.connectors.base import AlertSource, TechniqueCatalog, parse_timestamp
 from ti_mcp.domain.analysis import AnalysisService
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.extraction import extract_indicators
@@ -18,6 +17,8 @@ from ti_mcp.domain.models import (
     Risk,
     RiskLevel,
 )
+from ti_mcp.domain.ports import AlertSource, TechniqueCatalog
+from ti_mcp.domain.timestamps import parse_timestamp
 from ti_mcp.domain.validation import (
     IndicatorValidationError,
     validate_alert_id,
@@ -67,12 +68,14 @@ class AlertAnalysisService:
         catalog: TechniqueCatalog | None = None,
         max_indicators: int = 10,
         concurrency: int = 4,
+        internal_domains: frozenset[str] = frozenset(),
     ) -> None:
         self._alerts = alerts
         self._analysis = analysis
         self._catalog = catalog
         self._max_indicators = max_indicators
         self._concurrency = concurrency
+        self._internal_domains = internal_domains
 
     async def list_alerts(self, limit: int, min_level: int, since_hours: int) -> AlertList:
         raw = await self._alerts.list_alerts(limit, min_level, since_hours)
@@ -87,7 +90,7 @@ class AlertAnalysisService:
     async def analyze_alert(self, alert_id: str) -> AlertReport:
         raw = await self._alerts.get_alert(validate_alert_id(alert_id))
         summary = summarize_alert(raw)
-        extracted, discarded = extract_indicators(raw)
+        extracted, discarded = extract_indicators(raw, self._internal_domains)
         selected = extracted[: self._max_indicators]
         not_analyzed = len(extracted) - len(selected)
 
@@ -100,7 +103,7 @@ class AlertAnalysisService:
 
         indicators = list(await asyncio.gather(*(analyze(item) for item in selected)))
         techniques, unresolved = await self._resolve_techniques(summary.mitre_ids)
-        risk = self._overall_risk(indicators)
+        risk = self._overall_risk(indicators, not_analyzed)
         partial = (
             not_analyzed > 0
             or bool(unresolved)
@@ -142,7 +145,7 @@ class AlertAnalysisService:
         return resolved, unresolved
 
     @staticmethod
-    def _overall_risk(indicators: list[AlertIndicatorReport]) -> Risk:
+    def _overall_risk(indicators: list[AlertIndicatorReport], not_analyzed: int) -> Risk:
         if not indicators:
             return Risk(
                 level=RiskLevel.INDETERMINATE,
@@ -150,6 +153,12 @@ class AlertAnalysisService:
                 explanation="No external indicator could be extracted from this alert",
             )
         worst = max(indicators, key=lambda item: _RISK_ORDER[item.report.risk.level]).report
+        if not_analyzed and worst.risk.level == RiskLevel.LOW:
+            return Risk(
+                level=RiskLevel.INDETERMINATE,
+                rule="R4",
+                explanation=f"{not_analyzed} indicator(s) over the limit were not analyzed",
+            )
         return Risk(
             level=worst.risk.level,
             rule=worst.risk.rule,

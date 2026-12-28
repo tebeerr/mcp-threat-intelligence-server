@@ -16,6 +16,7 @@ import httpx
 
 from ti_mcp.config import Settings
 from ti_mcp.connectors.base import error_result
+from ti_mcp.connectors.http import SourceError, request_json
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceResult, SourceStatus
 
 _GUI_BASE_URL = "https://www.virustotal.com/gui"
@@ -57,11 +58,12 @@ class VirusTotalConnector:
     def __init__(
         self,
         settings: Settings,
-        client: httpx.AsyncClient | None = None,
+        client: httpx.AsyncClient,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._settings = settings
         self._client = client
+        self.cache_key = f"{self.name}:t{settings.virustotal_malicious_threshold}"
         self._limiter = _SlidingWindowLimiter(settings.virustotal_requests_per_minute, clock)
 
     async def lookup(self, indicator: Indicator) -> SourceResult:
@@ -73,39 +75,24 @@ class VirusTotalConnector:
 
         collection, gui_kind = _COLLECTIONS[indicator.type]
         endpoint = f"{self._settings.virustotal_base_url}/{collection}/{_object_id(indicator)}"
-        client = self._client or httpx.AsyncClient(
-            timeout=self._settings.virustotal_timeout_seconds,
-            follow_redirects=False,
-        )
-        should_close = self._client is None
-
         try:
-            response = await client.get(
+            payload = await request_json(
+                self._client,
+                "GET",
                 endpoint,
-                headers={"x-apikey": self._settings.virustotal_api_key, "Accept": "application/json"},
+                headers={"x-apikey": self._settings.virustotal_api_key},
+                timeout=self._settings.virustotal_timeout_seconds,
             )
-            if response.status_code == 429:
-                return error_result(self.name, retrieved_at, ErrorCode.SOURCE_RATE_LIMITED)
-            if response.status_code == 404:
-                return SourceResult(
-                    name=self.name,
-                    status=SourceStatus.OK,
-                    retrieved_at=retrieved_at,
-                    is_malicious=False,
-                    note="Indicator unknown to VirusTotal",
-                )
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, dict):
-                return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
-            return self._map_response(payload, gui_kind, indicator.type, retrieved_at)
-        except httpx.TimeoutException:
-            return error_result(self.name, retrieved_at, ErrorCode.SOURCE_TIMEOUT)
-        except (httpx.HTTPError, ValueError):
-            return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
-        finally:
-            if should_close:
-                await client.aclose()
+        except SourceError as exc:
+            return error_result(self.name, retrieved_at, exc.code)
+        if payload is None:
+            return SourceResult(
+                name=self.name,
+                status=SourceStatus.OK,
+                retrieved_at=retrieved_at,
+                note="Indicator unknown to VirusTotal",
+            )
+        return self._map_response(payload, gui_kind, indicator.type, retrieved_at)
 
     def _map_response(
         self,
@@ -152,6 +139,7 @@ class VirusTotalConnector:
             source_confidence=round(malicious / engines, 3) if engines else None,
             tags=_tags(attributes),
             is_malicious=is_malicious,
+            suspicious=is_malicious is None and engines > 0,
             note=_note(attributes, counts, engines, verdict, indicator_type),
         )
 

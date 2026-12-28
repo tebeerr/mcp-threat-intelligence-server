@@ -5,14 +5,16 @@ from datetime import datetime, timezone
 import httpx
 
 from ti_mcp.config import Settings
-from ti_mcp.connectors.base import error_result, parse_timestamp
+from ti_mcp.connectors.base import error_result
+from ti_mcp.connectors.http import SourceError, request_json
+from ti_mcp.domain.timestamps import parse_timestamp
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceResult, SourceStatus
 
 
 class URLhausConnector:
     name = "urlhaus"
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient) -> None:
         self._settings = settings
         self._client = client
 
@@ -34,32 +36,25 @@ class URLhausConnector:
             IndicatorType.URL: ("url", {"url": indicator.value}),
             IndicatorType.SHA256: ("payload", {"sha256_hash": indicator.value}),
         }[indicator.type]
-        client = self._client or httpx.AsyncClient(
-            timeout=self._settings.urlhaus_timeout_seconds,
-            follow_redirects=False,
-        )
-        should_close = self._client is None
-
         try:
-            response = await client.post(
+            payload = await request_json(
+                self._client,
+                "POST",
                 f"{self._settings.urlhaus_base_url}/{path}/",
                 data=form,
                 headers={"Auth-Key": self._settings.urlhaus_auth_key},
+                timeout=self._settings.urlhaus_timeout_seconds,
             )
-            if response.status_code == 429:
-                return error_result(self.name, retrieved_at, ErrorCode.SOURCE_RATE_LIMITED)
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, dict):
-                return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
-            return self._map_response(path, payload, retrieved_at)
-        except httpx.TimeoutException:
-            return error_result(self.name, retrieved_at, ErrorCode.SOURCE_TIMEOUT)
-        except (httpx.HTTPError, ValueError):
-            return error_result(self.name, retrieved_at, ErrorCode.SOURCE_UNAVAILABLE)
-        finally:
-            if should_close:
-                await client.aclose()
+        except SourceError as exc:
+            return error_result(self.name, retrieved_at, exc.code)
+        if payload is None:
+            return SourceResult(
+                name=self.name,
+                status=SourceStatus.OK,
+                retrieved_at=retrieved_at,
+                note="Indicator unknown to URLhaus",
+            )
+        return self._map_response(path, payload, retrieved_at)
 
     def _map_response(self, path: str, payload: dict, retrieved_at: datetime) -> SourceResult:
         status = payload.get("query_status")
@@ -68,7 +63,6 @@ class URLhausConnector:
                 name=self.name,
                 status=SourceStatus.OK,
                 retrieved_at=retrieved_at,
-                is_malicious=False,
                 note="Indicator not listed by URLhaus",
             )
         if status != "ok":

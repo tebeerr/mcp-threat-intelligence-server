@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timezone
 from time import perf_counter
 
-from ti_mcp.connectors.base import ThreatIntelConnector
+from ti_mcp.domain.ports import ThreatIntelConnector
 from ti_mcp.domain.correlation import correlate
 from ti_mcp.domain.models import (
     ErrorCode,
@@ -29,13 +29,19 @@ class AnalysisService:
         connectors: list[ThreatIntelConnector],
         max_indicator_length: int = 2048,
         source_timeout_seconds: float = 15.0,
-    ):
+        internal_domains: frozenset[str] = frozenset(),
+        not_configured: tuple[str, ...] = (),
+    ) -> None:
         self._connectors = connectors
         self._max_indicator_length = max_indicator_length
         self._source_timeout_seconds = source_timeout_seconds
+        self._internal_domains = internal_domains
+        self._limits = [*_LIMITS, *(f"Source not configured: {name}" for name in not_configured)]
 
     async def analyze(self, value: str) -> Report:
-        indicator = validate_indicator(value, self._max_indicator_length)
+        indicator = validate_indicator(
+            value, self._max_indicator_length, self._internal_domains
+        )
         results = await self._collect(indicator, self._connectors)
         unique_results, correlation = correlate(results)
         risk, uncertainty = assess_risk(unique_results, correlation)
@@ -48,12 +54,14 @@ class AnalysisService:
             risk=risk,
             uncertainty=uncertainty,
             summary=self._summary(indicator, unique_results, risk.level.value, uncertainty.level),
-            limits=_LIMITS,
+            limits=self._limits,
         )
 
     async def lookup(self, value: str, sources: list[str] | None = None) -> LookupResult:
         """Raw per-source facts, optionally restricted to named sources."""
-        indicator = validate_indicator(value, self._max_indicator_length)
+        indicator = validate_indicator(
+            value, self._max_indicator_length, self._internal_domains
+        )
         connectors = self._connectors
         if sources:
             known = {connector.name for connector in connectors}
@@ -68,7 +76,7 @@ class AnalysisService:
             status="partial" if failed else "ok",
             indicator=indicator,
             sources=results,
-            limits=_LIMITS,
+            limits=self._limits,
         )
 
     async def _collect(

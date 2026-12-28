@@ -84,7 +84,8 @@ class WazuhIndexerConnector:
             if should_close:
                 await client.aclose()
 
-        hits = payload.get("hits", {}).get("hits") if isinstance(payload, dict) else None
+        hits = payload.get("hits") if isinstance(payload, dict) else None
+        hits = hits.get("hits") if isinstance(hits, dict) else None
         if not isinstance(hits, list):
             raise ServiceError(ErrorCode.SOURCE_UNAVAILABLE, "Unexpected Wazuh indexer response")
         return [

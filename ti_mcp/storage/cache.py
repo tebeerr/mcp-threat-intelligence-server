@@ -14,7 +14,7 @@ from typing import Callable
 
 from pydantic import ValidationError
 
-from ti_mcp.connectors.base import ThreatIntelConnector
+from ti_mcp.domain.ports import ResultCache, ThreatIntelConnector
 from ti_mcp.domain.models import Indicator, SourceResult, SourceStatus
 
 logger = logging.getLogger(__name__)
@@ -83,16 +83,17 @@ class SQLiteCache:
 class CachedConnector:
     """Decorates a connector; `retrieved_at` keeps the original retrieval date."""
 
-    def __init__(self, connector: ThreatIntelConnector, cache: SQLiteCache) -> None:
+    def __init__(self, connector: ThreatIntelConnector, cache: ResultCache) -> None:
         self._connector = connector
         self._cache = cache
         self.name = connector.name
+        self._key = getattr(connector, "cache_key", connector.name)
 
     async def lookup(self, indicator: Indicator) -> SourceResult:
-        cached = await asyncio.to_thread(self._cache.get, self.name, indicator)
+        cached = await asyncio.to_thread(self._cache.get, self._key, indicator)
         if cached is not None:
             return cached
         result = await self._connector.lookup(indicator)
         if result.status == SourceStatus.OK:
-            await asyncio.to_thread(self._cache.put, self.name, indicator, result)
+            await asyncio.to_thread(self._cache.put, self._key, indicator, result)
         return result
