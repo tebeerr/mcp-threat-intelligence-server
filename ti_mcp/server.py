@@ -27,6 +27,7 @@ from ti_mcp.domain.models import (
     AttackSoftware,
     AttackTechnique,
     ErrorCode,
+    HistoryReport,
     IncidentList,
     LookupResult,
     Report,
@@ -42,6 +43,7 @@ from ti_mcp.domain.validation import (
     validate_technique_id,
 )
 from ti_mcp.storage.cache import CachedConnector, SQLiteCache
+from ti_mcp.storage.history import SQLiteHistory
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,14 @@ def create_server(
     ) -> LookupResult | ToolErrorResponse:
         """Return per-source facts for an IOC, without correlation or a risk judgement."""
         return await _guarded(service.lookup(value, sources))
+
+    @server.tool()
+    async def get_indicator_history(value: str) -> HistoryReport | ToolErrorResponse:
+        """Tell whether an IOC is new here: past analyses, alerts and verdict changes.
+
+        Reads only the local history. It does not look the indicator up or count as an analysis.
+        """
+        return await _guarded(service.get_history(value))
 
     @server.tool()
     async def get_attack_technique(technique_id: str) -> AttackTechnique | ToolErrorResponse:
@@ -245,6 +255,13 @@ def main() -> None:
     warn_about_quota(settings)
     client = httpx.AsyncClient(follow_redirects=False)
     connectors, not_configured = build_connectors(settings, client)
+    wazuh = WazuhIndexerConnector(settings.wazuh)
+    hunting = AlertCorrelationService(
+        wazuh, settings.internal_domains, settings.max_indicator_length
+    )
+    wazuh_configured = all(
+        (settings.wazuh.indexer_url, settings.wazuh.username, settings.wazuh.password)
+    )
     service = AnalysisService(
         connectors=connectors,
         max_indicator_length=settings.max_indicator_length,
@@ -252,18 +269,17 @@ def main() -> None:
         internal_domains=settings.internal_domains,
         not_configured=not_configured,
         ip_context=build_ip_context(settings, client),
+        machines=hunting if wazuh_configured else None,
+        history=SQLiteHistory(settings.history_path) if settings.history_enabled else None,
     )
     catalog = AttackCatalog(settings.attack_stix_path)
-    wazuh = WazuhIndexerConnector(settings.wazuh)
     alerts = AlertAnalysisService(
         alerts=wazuh,
         analysis=service,
         catalog=catalog,
         max_indicators=settings.max_alert_indicators,
         internal_domains=settings.internal_domains,
-    )
-    hunting = AlertCorrelationService(
-        wazuh, settings.internal_domains, settings.max_indicator_length
+        critical_agents=settings.critical_agents,
     )
     create_server(service, alerts, catalog, client, hunting).run(transport="stdio")
 

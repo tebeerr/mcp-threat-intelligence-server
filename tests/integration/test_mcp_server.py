@@ -31,6 +31,7 @@ async def test_mcp_tool_is_discoverable_and_returns_structured_report():
     assert {tool.name for tool in listed.tools} == {
         "analyze_indicator",
         "lookup_indicator",
+        "get_indicator_history",
         "get_attack_technique",
         "list_wazuh_alerts",
         "analyze_alert",

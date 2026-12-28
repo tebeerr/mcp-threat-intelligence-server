@@ -22,6 +22,7 @@ from ti_mcp.domain.models import (
     TriageReport,
 )
 from ti_mcp.domain.ports import AlertSource, TechniqueCatalog
+from ti_mcp.domain.scoring import score_alert
 from ti_mcp.domain.timestamps import parse_timestamp
 from ti_mcp.domain.validation import (
     IndicatorValidationError,
@@ -75,7 +76,9 @@ class AlertAnalysisService:
         max_indicators: int = 10,
         concurrency: int = 4,
         internal_domains: frozenset[str] = frozenset(),
+        critical_agents: frozenset[str] = frozenset(),
     ) -> None:
+        self._critical_agents = critical_agents
         self._alerts = alerts
         self._analysis = analysis
         self._catalog = catalog
@@ -109,6 +112,7 @@ class AlertAnalysisService:
                 rank=rank,
                 alert=report.alert,
                 risk=report.risk,
+                score=report.score.value,
                 uncertainty=_alert_uncertainty(report),
                 indicators=[
                     TriageIndicator(
@@ -152,13 +156,24 @@ class AlertAnalysisService:
 
         async def analyze(item: ExtractedIndicator) -> AlertIndicatorReport:
             async with semaphore:
-                report = await self._analysis.analyze(item.indicator.value)
+                report = await self._analysis.analyze(
+                    item.indicator.value, alert_id=summary.id
+                )
             return AlertIndicatorReport(field=item.field, report=report)
 
         indicators = list(await asyncio.gather(*(analyze(item) for item in selected)))
         techniques, unresolved = await self._resolve_techniques(summary.mitre_ids)
         families = await self._match_families(indicators, summary.mitre_ids)
         risk = self._overall_risk(indicators, not_analyzed)
+        best = max(
+            (item.report.score for item in indicators),
+            key=lambda score: -1 if score.value is None else score.value,
+            default=None,
+        )
+        critical = any(
+            agent and agent.casefold() in self._critical_agents
+            for agent in (summary.agent_id, summary.agent_name)
+        )
         partial = (
             not_analyzed > 0
             or bool(unresolved)
@@ -174,6 +189,7 @@ class AlertAnalysisService:
             unresolved_techniques=unresolved,
             malware_families=families,
             risk=risk,
+            score=score_alert(best, critical),
             summary=(
                 f"Alert {summary.id}: {len(indicators)} indicator(s) analyzed, "
                 f"{not_analyzed} over the limit, {len(discarded)} kind(s) of candidate discarded, "
@@ -257,6 +273,7 @@ class AlertAnalysisService:
             rule=worst.risk.rule,
             explanation=f"Highest risk among the indicators, from {worst.indicator.value}: "
             f"{worst.risk.explanation}",
+            adjustments=worst.risk.adjustments,
         )
 
 

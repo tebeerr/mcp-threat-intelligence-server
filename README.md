@@ -23,7 +23,7 @@ indicator directly.
 
 | Component | Status |
 | --- | --- |
-| MCP server and the 9 tools | Run over stdio |
+| MCP server and the 10 tools | Run over stdio |
 | ATT&CK sync and lookups | Run against the real MITRE bundle |
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
@@ -40,10 +40,11 @@ flowchart TD
     claude <-->|MCP over stdio| protocol
 
     subgraph server [ti-mcp: local Python process]
-        protocol[Protocol layer<br/>server.py: 9 tools, structured errors]
+        protocol[Protocol layer<br/>server.py: 10 tools, structured errors]
         protocol --> domain[Domain layer<br/>validation, extraction, orchestration,<br/>correlation, risk, report]
         domain --> connectors[Connectors]
         connectors --> cache[(SQLite cache)]
+        domain --> history[(SQLite history)]
         connectors --> stix[(ATT&CK STIX bundle)]
     end
 
@@ -69,7 +70,7 @@ flowchart TD
 | Protocol | `ti_mcp/server.py` | Declares the tools and turns every failure into a structured error |
 | Domain | `ti_mcp/domain/` | Business logic, independent of MCP and testable on its own |
 | Connectors | `ti_mcp/connectors/` | One adapter per external system, with sanitized errors |
-| Storage | `ti_mcp/storage/` | SQLite cache with a TTL |
+| Storage | `ti_mcp/storage/` | SQLite cache with a TTL, and the history of past verdicts |
 
 ### Alert analysis flow
 
@@ -83,7 +84,8 @@ What happens when Claude calls `analyze_alert`:
 4. **Enrich:** query every source in parallel, using the cache when possible, with a time limit per
    source.
 5. **Correlate:** normalize tags, remove duplicates and detect disagreement between sources.
-6. **Assess:** apply rules R1 to R4 to each IOC, with uncertainty reported separately.
+6. **Assess:** apply rules R1 to R4 to each IOC, adjust with R5 and R7, and compute the score, with
+   uncertainty reported separately.
 7. **Report:** return JSON with the alert reference, the origin field of each IOC, sources and dates,
    resolved ATT&CK techniques, overall risk and limits.
 
@@ -93,6 +95,7 @@ What happens when Claude calls `analyze_alert`:
 | --- | --- | --- |
 | `analyze_indicator` | `value` | Full report for one IOC: sources, correlation, risk, uncertainty |
 | `lookup_indicator` | `value`, `sources` (optional) | Per-source facts only, with no risk judgement |
+| `get_indicator_history` | `value` | Whether an IOC is new here: past analyses, alerts and verdict changes |
 | `get_attack_technique` | `technique_id` | ATT&CK technique from the local STIX data, such as `T1059.001` |
 | `get_attack_software` | `name` | ATT&CK malware or tool by name, alias or id, such as `Emotet`, with its known techniques |
 | `list_wazuh_alerts` | `limit` (1-100, default 20), `min_level` (0-16, default 3), `since_hours` (1-720, default 24) | Recent alerts, newest first, without raw logs |
@@ -202,6 +205,19 @@ Rules are checked in this order:
 | R4 | No malicious report, but a source failed, reported weak detections, or no source gave a verdict | `indeterminate` |
 | R3 | All sources answered, none reports it as malicious and at least one examined it and found it clean | `low` |
 
+Two rules then adjust the level. Each step is listed in `risk.adjustments`, and `risk.rule` keeps the
+starting rule. Both need at least one malicious report:
+
+| Rule | Condition | Effect |
+| --- | --- | --- |
+| R5 | Every malicious report is dated, and older than 180 days | One level down |
+| R7 | The IOC was seen on 3 or more Wazuh agents in the last 7 days | One level up |
+
+- **R5 never leads to `low`.** The order is `high`, `medium`, `indeterminate`, `low`, so old evidence ends
+  at `indeterminate` at worst. File hashes are exempt: a file does not change owner like an IP address.
+- **R7 ignores unreported IOCs.** Common harmless addresses are seen on every machine. The count needs
+  Wazuh. If it fails, uncertainty becomes `elevated` and the level does not move.
+- **R6 is reserved** for known harmless services, which need a source such as GreyNoise.
 - **Uncertainty is separate from risk.** It becomes `elevated` when a source is unavailable, sources
   disagree or a rate limit was reached.
 - **Alert risk** is the highest risk among its IOCs, ranked `high`, `medium`, `indeterminate`, `low`.
@@ -215,6 +231,34 @@ Rules are checked in this order:
   engines is reported as `source_confidence`.
 - **The Wazuh rule level is context only.** It never changes the risk.
 - **A low risk is not proof of safety.** It only means these sources hold no malicious report.
+
+### Score
+
+`score.value` goes from 0 to 100 and helps to order IOCs of the same risk level. The level stays the
+verdict. `score.contributions` lists every point:
+
+| Contribution | Points |
+| --- | --- |
+| Malicious report from URLhaus / OTX / VirusTotal | 35 / 25 / 25 |
+| Share of VirusTotal engines that flag the IOC | up to 20 |
+| Stale report, as in R5 | half of that source's points |
+| A few detections, below the threshold | 10 |
+| Source examined it and found it clean | -10 |
+| Malicious report, and seen on 3 or more machines | 15 |
+| Alert from a machine in `CRITICAL_AGENTS`, alert score above 0 | 15 |
+
+The score is `null` when no source gave a verdict, because a 0 would read as clean. The weights are chosen
+by judgement, not measured on real incidents.
+
+### Local history
+
+Each analysis is stored in a local SQLite file, separate from the cache. Reports have a `history` part that
+describes the IOC before the current analysis: whether it is new, when it was first and last analyzed, in
+how many alerts, and how its verdict changed. Only analyses by this server count, not every Wazuh alert.
+An analysis with an unavailable source is counted, but its verdict is not kept.
+
+The file keeps IOCs, alert ids and risk levels until you delete it. Set `HISTORY_ENABLED=false` to turn it
+off.
 
 ## Security properties
 
@@ -336,7 +380,10 @@ Settings are read from the process environment, then from `.env`. The process en
 | `WAZUH_TIMEOUT_SECONDS` | `10` | Indexer HTTP timeout |
 | `INTERNAL_DOMAINS` | none | Comma-separated domains that are never sent out, subdomains included |
 | `MAX_ALERT_INDICATORS` | `10` | Most IOCs looked up per alert, at least 1; the excess is reported as `not_analyzed` |
-| `TI_MCP_DATA_DIR` | `~/.ti-mcp` | Folder for the cache and ATT&CK bundle |
+| `CRITICAL_AGENTS` | none | Comma-separated Wazuh agent names or ids whose alerts score higher |
+| `HISTORY_ENABLED` | `true` | Keep a local history of past verdicts |
+| `HISTORY_DB_PATH` | `<data dir>/history.sqlite3` | History database path |
+| `TI_MCP_DATA_DIR` | `~/.ti-mcp` | Folder for the cache, history and ATT&CK bundle |
 | `CACHE_DB_PATH` | `<data dir>/cache.sqlite3` | Cache database path |
 | `CACHE_TTL_SECONDS` | `3600` | Cache lifetime; `0` disables the cache |
 | `ATTACK_STIX_PATH` | `<data dir>/enterprise-attack.json` | ATT&CK bundle path |
@@ -368,7 +415,8 @@ ti_mcp/
 │   ├── hunting.py        IOC sightings and alert grouping
 │   ├── incidents.py      Rules that link alerts into incidents
 │   ├── correlation.py    Normalization, deduplication, conflict detection
-│   └── risk.py           Rules R1 to R4 and uncertainty
+│   ├── risk.py           Rules R1 to R5 and R7, and uncertainty
+│   └── scoring.py        Score from 0 to 100
 ├── connectors/
 │   ├── base.py           Shared error result helper
 │   ├── http.py           Shared HTTP requests and error mapping
@@ -380,7 +428,8 @@ ti_mcp/
 │   ├── attack.py         ATT&CK catalog from local STIX data
 │   └── wazuh.py          Wazuh indexer, read-only
 └── storage/
-    └── cache.py          SQLite TTL cache and caching connector
+    ├── cache.py          SQLite TTL cache and caching connector
+    └── history.py        SQLite history of past verdicts
 tests/
 ├── unit/                 One module at a time
 ├── integration/          Full flows through an in-memory MCP session
@@ -424,9 +473,8 @@ After changing a dependency in `pyproject.toml`, run `uv lock`.
 - Validate the connectors against a real Wazuh lab and a real URLhaus key
 - MD5 and SHA-1 indicators
 - Lab extension: web server and domain controller
-- Local history of past verdicts, to answer "is this new here?"
 - Domain age, network owner and country as context
-- Explainable 0-100 score and rules R5 to R7
+- Rule R6: a known harmless service lowers the risk
 - Analyst feedback: false positives and allowlist, confirmed by a human
 - Keyless vulnerability sources: CISA KEV, EPSS, NVD
 - Sources that need a key: ThreatFox, MalwareBazaar, AbuseIPDB, GreyNoise, and VirusTotal pivoting

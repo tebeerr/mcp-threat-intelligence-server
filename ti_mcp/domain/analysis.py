@@ -6,17 +6,21 @@ import logging
 from time import perf_counter
 
 from ti_mcp.domain.correlation import correlate
+from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.models import (
     ErrorCode,
+    HistoryReport,
     Indicator,
     IndicatorType,
     LookupResult,
     Report,
     SourceResult,
     SourceStatus,
+    Uncertainty,
 )
-from ti_mcp.domain.ports import ThreatIntelConnector
-from ti_mcp.domain.risk import assess_risk
+from ti_mcp.domain.ports import HistoryStore, MachineCounter, ThreatIntelConnector
+from ti_mcp.domain.risk import adjust_risk, assess_risk
+from ti_mcp.domain.scoring import score_indicator
 from ti_mcp.domain.validation import IndicatorValidationError, validate_indicator
 
 logger = logging.getLogger(__name__)
@@ -47,7 +51,11 @@ class AnalysisService:
         internal_domains: frozenset[str] = frozenset(),
         not_configured: tuple[str, ...] = (),
         ip_context: list[ThreatIntelConnector] | None = None,
+        machines: MachineCounter | None = None,
+        history: HistoryStore | None = None,
     ) -> None:
+        self._machines = machines
+        self._history = history
         self._connectors = connectors
         self._max_indicator_length = max_indicator_length
         self._source_timeout_seconds = source_timeout_seconds
@@ -57,7 +65,7 @@ class AnalysisService:
         if self._ip_context:
             self._limits.append(_CONTEXT_LIMIT)
 
-    async def analyze(self, value: str) -> Report:
+    async def analyze(self, value: str, alert_id: str | None = None) -> Report:
         indicator = validate_indicator(
             value, self._max_indicator_length, self._internal_domains
         )
@@ -69,6 +77,22 @@ class AnalysisService:
         risk, uncertainty = assess_risk(unique_results, correlation)
         failed = any(result.status == SourceStatus.ERROR for result in unique_results)
         status = "partial" if failed or not unique_results else "ok"
+        now = datetime.now(timezone.utc)
+        machines = None
+        # The spread only matters, and is only searched, for a reported indicator.
+        if self._machines is not None and correlation.agreeing_sources:
+            machines = await self._count_machines(self._machines, indicator)
+            if machines is None:
+                uncertainty = Uncertainty(
+                    level="elevated",
+                    reasons=[*uncertainty.reasons, "Number of affected machines unknown"],
+                )
+        risk = adjust_risk(risk, unique_results, indicator.type, machines, now)
+        history = None
+        if self._history is not None:
+            history = await asyncio.to_thread(
+                self._history.record, indicator, risk.level, status == "ok", alert_id
+            )
         return Report(
             status=status,
             indicator=indicator,
@@ -76,10 +100,42 @@ class AnalysisService:
             context=context,
             correlation=correlation,
             risk=risk,
+            score=score_indicator(unique_results, indicator.type, machines, now),
+            machines_affected=machines,
+            history=history,
             uncertainty=uncertainty,
             summary=self._summary(indicator, unique_results, risk.level.value, uncertainty.level),
             limits=self._limits,
         )
+
+    async def get_history(self, value: str) -> HistoryReport:
+        """Past analyses of an indicator; nothing is looked up or recorded."""
+        indicator = validate_indicator(
+            value, self._max_indicator_length, self._internal_domains
+        )
+        history = (
+            await asyncio.to_thread(self._history.get, indicator) if self._history else None
+        )
+        if history is None:
+            raise ServiceError(
+                ErrorCode.SOURCE_UNAVAILABLE, "The local history is turned off or unreadable"
+            )
+        return HistoryReport(
+            indicator=indicator,
+            history=history,
+            limits=["Only analyses made by this server are counted, not every Wazuh alert"],
+        )
+
+    async def _count_machines(
+        self, counter: MachineCounter, indicator: Indicator
+    ) -> int | None:
+        try:
+            return await asyncio.wait_for(
+                counter.count_machines(indicator), self._source_timeout_seconds
+            )
+        except Exception as exc:
+            logger.warning("machine_count_failed", extra={"error_type": type(exc).__name__})
+            return None
 
     async def lookup(self, value: str, sources: list[str] | None = None) -> LookupResult:
         """Raw per-source facts, optionally restricted to named sources."""
