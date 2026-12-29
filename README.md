@@ -23,7 +23,7 @@ indicator directly.
 
 | Component | Status |
 | --- | --- |
-| MCP server and the 10 tools | Run over stdio |
+| MCP server and the 13 tools | Run over stdio |
 | ATT&CK sync and lookups | Run against the real MITRE bundle |
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
@@ -40,11 +40,12 @@ flowchart TD
     claude <-->|MCP over stdio| protocol
 
     subgraph server [ti-mcp: local Python process]
-        protocol[Protocol layer<br/>server.py: 10 tools, structured errors]
+        protocol[Protocol layer<br/>server.py: 13 tools, structured errors]
         protocol --> domain[Domain layer<br/>validation, extraction, orchestration,<br/>correlation, risk, report]
         domain --> connectors[Connectors]
         connectors --> cache[(SQLite cache)]
         domain --> history[(SQLite history)]
+        domain --> feedback[(Analyst feedback)]
         connectors --> stix[(ATT&CK STIX bundle)]
     end
 
@@ -70,7 +71,7 @@ flowchart TD
 | Protocol | `ti_mcp/server.py` | Declares the tools and turns every failure into a structured error |
 | Domain | `ti_mcp/domain/` | Business logic, independent of MCP and testable on its own |
 | Connectors | `ti_mcp/connectors/` | One adapter per external system, with sanitized errors |
-| Storage | `ti_mcp/storage/` | SQLite cache with a TTL, and the history of past verdicts |
+| Storage | `ti_mcp/storage/` | SQLite cache with a TTL, the history of past verdicts, and analyst feedback |
 
 ### Alert analysis flow
 
@@ -96,6 +97,9 @@ What happens when Claude calls `analyze_alert`:
 | `analyze_indicator` | `value` | Full report for one IOC: sources, correlation, risk, uncertainty |
 | `lookup_indicator` | `value`, `sources` (optional) | Per-source facts only, with no risk judgement |
 | `get_indicator_history` | `value` | Whether an IOC is new here: past analyses, alerts and verdict changes |
+| `mark_false_positive` | `value`, `reason` | Request to ignore the sources that now report an IOC as malicious |
+| `allowlist_indicator` | `value`, `reason` | Request that a harmless IOC always gets a low risk |
+| `list_analyst_feedback` | none | Pending and confirmed feedback |
 | `get_attack_technique` | `technique_id` | ATT&CK technique from the local STIX data, such as `T1059.001` |
 | `get_attack_software` | `name` | ATT&CK malware or tool by name, alias or id, such as `Emotet`, with its known techniques |
 | `list_wazuh_alerts` | `limit` (1-100, default 20), `min_level` (0-16, default 3), `since_hours` (1-720, default 24) | Recent alerts, newest first, without raw logs |
@@ -129,7 +133,7 @@ InternetDB is free for non-commercial use. Set `INTERNETDB_ENABLED=false` if tha
   found in dedicated fields only, not in raw logs or inside URLs.
 - **Incidents.** Two alerts are linked when they are at most `window_minutes` apart and share an external
   IOC, or the same agent and ATT&CK technique. The same agent alone does not link alerts. A shared
-  harmless IOC, such as a public DNS server, does.
+  harmless IOC, such as a public DNS server, does, unless it is allowlisted.
 - **Triage.** The `top_n` alerts are chosen by Wazuh level, then date. They are ranked by risk, then lower
   uncertainty, then Wazuh level.
 - **Malware families.** In `analyze_alert`, a tag from a source that reported a detection is matched to
@@ -249,6 +253,30 @@ verdict. `score.contributions` lists every point:
 
 The score is `null` when no source gave a verdict, because a 0 would read as clean. The weights are chosen
 by judgement, not measured on real incidents.
+
+### Analyst feedback
+
+`mark_false_positive` and `allowlist_indicator` only store a request. It has no effect until you confirm it
+in a terminal:
+
+```powershell
+ti-mcp-feedback              # confirm or refuse each pending request
+ti-mcp-feedback --list       # show confirmed feedback
+ti-mcp-feedback --remove 3   # delete an entry
+```
+
+No MCP tool can confirm. Text in an alert could otherwise trick the LLM into allowlisting an attacker. The
+review only runs in an interactive terminal, so do not give an AI agent a terminal to answer it.
+
+| Feedback | Effect once confirmed |
+| --- | --- |
+| False positive | The sources that reported the IOC at request time count as not malicious, then the rules run as usual. A source that reports it later still counts |
+| Allowlist | The risk is `low` with rule `ALLOWLIST`, whatever the sources say. The IOC no longer links alerts in `group_alerts` |
+
+- Reports still show what every source said, and list the applied entries in `feedback`.
+- An entry covers exactly one value: a domain does not include its subdomains or URLs.
+- Entries do not expire. Remove an allowlisted IP address when its owner changes.
+- If the feedback file cannot be read, analyses run without it, so a failure never lowers a risk.
 
 ### Local history
 
@@ -383,7 +411,8 @@ Settings are read from the process environment, then from `.env`. The process en
 | `CRITICAL_AGENTS` | none | Comma-separated Wazuh agent names or ids whose alerts score higher |
 | `HISTORY_ENABLED` | `true` | Keep a local history of past verdicts |
 | `HISTORY_DB_PATH` | `<data dir>/history.sqlite3` | History database path |
-| `TI_MCP_DATA_DIR` | `~/.ti-mcp` | Folder for the cache, history and ATT&CK bundle |
+| `FEEDBACK_DB_PATH` | `<data dir>/feedback.sqlite3` | Analyst feedback database path |
+| `TI_MCP_DATA_DIR` | `~/.ti-mcp` | Folder for the cache, history, feedback and ATT&CK bundle |
 | `CACHE_DB_PATH` | `<data dir>/cache.sqlite3` | Cache database path |
 | `CACHE_TTL_SECONDS` | `3600` | Cache lifetime; `0` disables the cache |
 | `ATTACK_STIX_PATH` | `<data dir>/enterprise-attack.json` | ATT&CK bundle path |
@@ -403,6 +432,7 @@ ti_mcp/
 ├── server.py             MCP tools and application wiring
 ├── config.py             Settings, .env loading, JSON logging
 ├── attack_sync.py        ti-mcp-sync-attack command
+├── feedback_review.py    ti-mcp-feedback command
 ├── domain/
 │   ├── models.py         Input and report models
 │   ├── errors.py         Sanitized service errors
@@ -412,6 +442,7 @@ ti_mcp/
 │   ├── extraction.py     IOC extraction from Wazuh alerts
 │   ├── analysis.py       Parallel source lookups and per-IOC reports
 │   ├── alerts.py         Alert listing, alert-level analysis and triage
+│   ├── feedback.py       Effect of confirmed feedback on the evidence
 │   ├── hunting.py        IOC sightings and alert grouping
 │   ├── incidents.py      Rules that link alerts into incidents
 │   ├── correlation.py    Normalization, deduplication, conflict detection
@@ -429,7 +460,8 @@ ti_mcp/
 │   └── wazuh.py          Wazuh indexer, read-only
 └── storage/
     ├── cache.py          SQLite TTL cache and caching connector
-    └── history.py        SQLite history of past verdicts
+    ├── history.py        SQLite history of past verdicts
+    └── feedback.py       SQLite store of analyst decisions
 tests/
 ├── unit/                 One module at a time
 ├── integration/          Full flows through an in-memory MCP session
@@ -475,7 +507,6 @@ After changing a dependency in `pyproject.toml`, run `uv lock`.
 - Lab extension: web server and domain controller
 - Domain age, network owner and country as context
 - Rule R6: a known harmless service lowers the risk
-- Analyst feedback: false positives and allowlist, confirmed by a human
 - Keyless vulnerability sources: CISA KEV, EPSS, NVD
 - Sources that need a key: ThreatFox, MalwareBazaar, AbuseIPDB, GreyNoise, and VirusTotal pivoting
 - Export to STIX 2.1, MISP or TheHive, approved by a human

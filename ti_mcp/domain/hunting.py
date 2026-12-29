@@ -1,5 +1,6 @@
 """Correlation across alerts: sightings of one indicator, and incidents."""
 
+import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -8,12 +9,13 @@ from ti_mcp.domain.extraction import extract_indicators, without_query
 from ti_mcp.domain.incidents import AlertEvidence, group_into_incidents
 from ti_mcp.domain.models import (
     AgentSightings,
+    FeedbackKind,
     IncidentList,
     Indicator,
     Sighting,
     SightingReport,
 )
-from ti_mcp.domain.ports import AlertSource
+from ti_mcp.domain.ports import AlertSource, FeedbackStore
 from ti_mcp.domain.validation import validate_indicator
 
 _MAX_ALERTS = 500
@@ -30,7 +32,9 @@ class AlertCorrelationService:
         alerts: AlertSource,
         internal_domains: frozenset[str] = frozenset(),
         max_indicator_length: int = 2048,
+        feedback: FeedbackStore | None = None,
     ) -> None:
+        self._feedback = feedback
         self._alerts = alerts
         self._internal_domains = internal_domains
         self._max_indicator_length = max_indicator_length
@@ -90,14 +94,19 @@ class AlertCorrelationService:
     ) -> IncidentList:
         raw = await self._alerts.recent_evidence(_MAX_ALERTS, min_level, since_hours)
         evidence: list[AlertEvidence] = []
+        allowed: dict[Indicator, bool] = {}
         for alert in raw:
             summary = summarize_alert(alert)
             if summary.timestamp is None:
                 continue
             extracted, _ = extract_indicators(alert, self._internal_domains)
-            evidence.append(AlertEvidence(
-                summary, summary.timestamp, tuple(item.indicator for item in extracted)
-            ))
+            linking = []
+            for item in extracted:
+                if item.indicator not in allowed:
+                    allowed[item.indicator] = await self._is_allowlisted(item.indicator)
+                if not allowed[item.indicator]:
+                    linking.append(item.indicator)
+            evidence.append(AlertEvidence(summary, summary.timestamp, tuple(linking)))
         incidents = group_into_incidents(evidence, timedelta(minutes=window_minutes))
         return IncidentList(
             since_hours=since_hours,
@@ -112,7 +121,14 @@ class AlertCorrelationService:
                 f"The newest {_MAX_ALERTS} alerts are examined, {_MAX_LISTED} incidents are listed",
                 "Alerts are linked by a shared external indicator, or by the same agent and "
                 "ATT&CK technique, within the time window",
-                "A shared harmless indicator, such as a public DNS server, also links alerts",
+                "A shared harmless indicator, such as a public DNS server, also links alerts "
+                "unless an analyst allowlisted it",
                 _TEXT_LIMIT,
             ],
         )
+
+    async def _is_allowlisted(self, indicator: Indicator) -> bool:
+        if self._feedback is None:
+            return False
+        entries = await asyncio.to_thread(self._feedback.active, indicator)
+        return any(entry.kind == FeedbackKind.ALLOWLIST for entry in entries)

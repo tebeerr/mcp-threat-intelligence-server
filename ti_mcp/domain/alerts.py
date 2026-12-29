@@ -226,6 +226,7 @@ class AlertAnalysisService:
         tags = {
             tag
             for item in indicators
+            if not item.report.feedback
             for source in item.report.sources
             if source.is_malicious or source.suspicious
             for tag in source.tags
