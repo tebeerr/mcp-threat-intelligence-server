@@ -13,12 +13,13 @@ from ti_mcp.config import Settings, configure_logging, load_settings_or_exit
 from ti_mcp.connectors.attack import AttackCatalog
 from ti_mcp.connectors.internetdb import InternetDBConnector
 from ti_mcp.connectors.otx import OTXConnector
+from ti_mcp.connectors.rdap import RDAPConnector
 from ti_mcp.connectors.tor import TorExitConnector
 from ti_mcp.connectors.urlhaus import URLhausConnector
 from ti_mcp.connectors.virustotal import VirusTotalConnector
 from ti_mcp.connectors.wazuh import WazuhIndexerConnector
 from ti_mcp.domain.alerts import AlertAnalysisService
-from ti_mcp.domain.analysis import AnalysisService
+from ti_mcp.domain.analysis import IP_TYPES, AnalysisService, ContextSource
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.hunting import AlertCorrelationService
 from ti_mcp.domain.models import (
@@ -31,6 +32,7 @@ from ti_mcp.domain.models import (
     FeedbackRequest,
     HistoryReport,
     IncidentList,
+    IndicatorType,
     LookupResult,
     Report,
     SightingReport,
@@ -249,20 +251,28 @@ def build_connectors(
     return [CachedConnector(connector, cache) for connector in connectors], not_configured
 
 
-def build_ip_context(
-    settings: Settings, client: httpx.AsyncClient
-) -> list[ThreatIntelConnector]:
-    """Keyless sources that describe an IP address without judging it."""
-    context: list[ThreatIntelConnector] = []
+def build_context(settings: Settings, client: httpx.AsyncClient) -> list[ContextSource]:
+    """Keyless sources that describe an indicator without judging it."""
+
+    def cached(connector: ThreatIntelConnector) -> ThreatIntelConnector:
+        if settings.cache_ttl_seconds == 0:
+            return connector
+        cache = SQLiteCache(settings.cache_path, settings.cache_ttl_seconds)
+        return CachedConnector(connector, cache)
+
+    context: list[ContextSource] = []
+    if settings.rdap.enabled:
+        context.append(ContextSource(
+            cached(RDAPConnector(settings.rdap, client)),
+            IP_TYPES | {IndicatorType.DOMAIN, IndicatorType.URL},
+        ))
     if settings.internetdb.enabled:
-        internetdb: ThreatIntelConnector = InternetDBConnector(settings.internetdb, client)
-        if settings.cache_ttl_seconds:
-            cache = SQLiteCache(settings.cache_path, settings.cache_ttl_seconds)
-            internetdb = CachedConnector(internetdb, cache)
-        context.append(internetdb)
+        context.append(ContextSource(
+            cached(InternetDBConnector(settings.internetdb, client)), IP_TYPES
+        ))
     if settings.tor.enabled:
         # Not cached per indicator: the connector keeps the whole list in memory.
-        context.append(TorExitConnector(settings.tor, client))
+        context.append(ContextSource(TorExitConnector(settings.tor, client), IP_TYPES))
     return context
 
 
@@ -295,7 +305,7 @@ def main() -> None:
         source_timeout_seconds=settings.source_timeout_seconds,
         internal_domains=settings.internal_domains,
         not_configured=not_configured,
-        ip_context=build_ip_context(settings, client),
+        context=build_context(settings, client),
         machines=hunting if wazuh_configured else None,
         history=SQLiteHistory(settings.history_path) if settings.history_enabled else None,
         feedback=feedback,

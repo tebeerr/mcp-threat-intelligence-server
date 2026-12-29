@@ -8,10 +8,10 @@ from tests.integration.test_mcp_server import StubConnector
 from ti_mcp.config import InternetDBSettings, Settings, TorSettings
 from ti_mcp.connectors.internetdb import InternetDBConnector
 from ti_mcp.connectors.tor import TorExitConnector
-from ti_mcp.domain.analysis import AnalysisService
+from ti_mcp.domain.analysis import IP_TYPES, AnalysisService, ContextSource
 from ti_mcp.domain.models import ErrorCode, Indicator, IndicatorType, SourceStatus
 from ti_mcp.domain.validation import IndicatorValidationError
-from ti_mcp.server import build_ip_context
+from ti_mcp.server import build_context
 
 IPV4 = Indicator(type=IndicatorType.IPV4, value=PUBLIC_IP)
 IPV6 = Indicator(type=IndicatorType.IPV6, value="2001:db8::1")
@@ -114,7 +114,8 @@ async def test_context_is_reported_apart_and_never_changes_the_risk():
     )
     broken = internetdb(httpx.Response(500))
     plain = await AnalysisService([StubConnector()]).analyze(PUBLIC_IP)
-    service = AnalysisService([StubConnector()], ip_context=[broken, tor])
+    context = [ContextSource(broken, IP_TYPES), ContextSource(tor, IP_TYPES)]
+    service = AnalysisService([StubConnector()], context=context)
     report = await service.analyze(PUBLIC_IP)
 
     assert [entry.name for entry in report.sources] == ["stub"]
@@ -133,10 +134,11 @@ async def test_context_is_reported_apart_and_never_changes_the_risk():
 
 def test_context_sources_can_be_turned_off(monkeypatch):
     client = http(lambda request: httpx.Response(200))
-    assert len(build_ip_context(Settings(), client)) == 2
+    assert len(build_context(Settings(), client)) == 3
     monkeypatch.setenv("INTERNETDB_ENABLED", "false")
     monkeypatch.setenv("TOR_EXIT_LIST_ENABLED", "0")
-    assert build_ip_context(Settings.from_env(), client) == []
+    monkeypatch.setenv("RDAP_ENABLED", "false")
+    assert build_context(Settings.from_env(), client) == []
     monkeypatch.setenv("TOR_EXIT_LIST_ENABLED", "maybe")
     with pytest.raises(ValueError, match="TOR_EXIT_LIST_ENABLED"):
         Settings.from_env()

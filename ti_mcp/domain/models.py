@@ -47,7 +47,7 @@ class Indicator(BaseModel):
 
 
 class HostFacts(BaseModel):
-    """Context about an IP address. None of it is a malicious verdict."""
+    """Context about an IP address or a domain. None of it is a malicious verdict."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -55,6 +55,13 @@ class HostFacts(BaseModel):
     open_ports: list[int] = Field(default_factory=list)
     vulnerabilities: list[str] = Field(default_factory=list)
     hostnames: list[str] = Field(default_factory=list)
+    network_owner: str | None = None
+    network_name: str | None = None
+    country: str | None = None
+    registered_domain: str | None = None
+    registered_at: datetime | None = None
+    domain_age_days: int | None = Field(default=None, ge=0)
+    recently_registered: bool | None = None
 
 
 class SourceResult(BaseModel):

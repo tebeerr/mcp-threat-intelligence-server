@@ -1,6 +1,7 @@
 """Shared HTTP handling: one place maps transport failures to error codes."""
 
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -20,12 +21,30 @@ def _retry_after(response: httpx.Response) -> int | None:
     return int(value) if value.isascii() and value.isdigit() and len(value) <= 6 else None
 
 
+_MAX_REDIRECTS = 3
+
+
 async def _request(
-    client: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    redirect_hosts: frozenset[str] = frozenset(),
+    **kwargs: Any,
 ) -> httpx.Response | None:
-    """Return a successful response, or None on 404. Raise SourceError otherwise."""
+    """Return a successful response, or None on 404. Raise SourceError otherwise.
+
+    A redirect is an error, unless it leads over HTTPS to one of `redirect_hosts`.
+    """
     try:
         response = await client.request(method, url, **kwargs)
+        for _ in range(_MAX_REDIRECTS):
+            if not response.has_redirect_location:
+                break
+            url = urljoin(url, response.headers["Location"])
+            target = urlsplit(url)
+            if target.scheme != "https" or target.hostname not in redirect_hosts:
+                break
+            response = await client.request(method, url, **kwargs)
         if response.status_code == 404:
             return None
         if response.status_code == 429:
