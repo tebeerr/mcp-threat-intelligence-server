@@ -29,6 +29,7 @@ indicator directly.
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
 | VirusTotal connector | Mapping checked on live responses for a benign IP and the EICAR test file |
 | InternetDB and Tor exit list | Mapping checked on live responses |
+| RDAP registration data | Tested with mocks based on RFC 9083, not yet on live responses |
 | Wazuh connector and IOC extraction | Tested with mocks. The sighting, grouping and triage queries also ran on OpenSearch 2.19 with the Wazuh 4.9 template and sample alerts, not yet against a real Wazuh indexer |
 | Wazuh lab | Setup guide only, not yet validated on real VMs |
 
@@ -54,6 +55,7 @@ flowchart TD
     connectors -->|HTTPS GET, validated IOC only| vt[VirusTotal]
     connectors -->|HTTPS GET, validated IPv4 only| idb[Shodan InternetDB]
     connectors -->|HTTPS, list download, no IOC sent| tor[Tor exit list]
+    connectors -->|HTTPS, validated IOC only| rdap[Domain and IP registries]
     connectors -->|HTTPS, _search only| indexer
 
     subgraph lab [Isolated Wazuh lab]
@@ -111,12 +113,19 @@ What happens when Claude calls `analyze_alert`:
 Supported IOC types: IPv4, IPv6, domain, HTTP(S) URL and SHA-256.
 
 Source names for `lookup_indicator` are `alienvault_otx`, `urlhaus` and `virustotal`, plus
-`shodan_internetdb` and `tor_exit_list` for IP addresses.
+the context sources `rdap` (IP addresses, domains and URLs), `shodan_internetdb` and `tor_exit_list` (IP
+addresses).
 
-### IP context
+### Context
 
-Reports on an IP address have a `context` list, from two sources that need no key:
+Reports have a `context` list, from sources that need no key:
 
+- **`rdap`, for domains and URLs:** registration date and age of the registered domain.
+  `recently_registered` is true under 30 days, which is suspicious but not proof. Sites under a shared
+  service such as `github.io` get no age, because the age of the service says nothing about them. Some
+  country TLDs have no RDAP service.
+- **`rdap`, for IP addresses:** owner and name of the network, and the country where it is registered. That
+  is not always where the machine is.
 - **`shodan_internetdb`:** open ports, hostnames and possible CVEs, from Shodan's weekly scan data. CVEs
   can be inferred from software versions, so they are not proof of a vulnerability. IPv4 only.
 - **`tor_exit_list`:** whether the address is a current Tor exit. The whole list is downloaded, so the
@@ -305,6 +314,9 @@ off.
 - **VirusTotal is queried, never fed.** Only existing reports are read with GET. URLs are never
   submitted for scanning and files are never uploaded, so a lookup does not make VirusTotal fetch the
   indicator or publish it as a new submission.
+- **Registration lookups go to official registries only.** IANA's lists say which registry to ask, and
+  redirects are followed only between those registries. The registry sees the registered domain, not the
+  full host name or URL.
 - **Malware links are dropped.** URLhaus sample download links are never included in reports.
 - **One failing source never blocks the others.** The report gets status `partial` and names the error.
 - **Secrets stay local.** Keys come from the environment or a git-ignored `.env`, and are excluded from
@@ -399,6 +411,9 @@ Settings are read from the process environment, then from `.env`. The process en
 | `TOR_EXIT_LIST_URL` | `https://check.torproject.org/torbulkexitlist` | Exit list, HTTPS only |
 | `TOR_EXIT_LIST_TIMEOUT_SECONDS` | `10` | Exit list HTTP timeout |
 | `TOR_EXIT_LIST_TTL_SECONDS` | `3600` | How long one download of the list is used |
+| `RDAP_ENABLED` | `true` | Look up domain age, network owner and country |
+| `RDAP_BOOTSTRAP_URL` | `https://data.iana.org/rdap` | IANA lists of responsible registries, HTTPS only |
+| `RDAP_TIMEOUT_SECONDS` | `10` | HTTP timeout of one registry request |
 | `SOURCE_TIMEOUT_SECONDS` | `15` | Hard limit on one source lookup |
 | `WAZUH_INDEXER_URL` | none | Indexer URL, such as `https://192.168.56.10:9200`, HTTPS only |
 | `WAZUH_USERNAME` | none | Read-only indexer account |
@@ -455,6 +470,7 @@ ti_mcp/
 │   ├── urlhaus.py        URLhaus
 │   ├── virustotal.py     VirusTotal API v3, read-only
 │   ├── internetdb.py     Shodan InternetDB, IP context
+│   ├── rdap.py           Domain age, network owner and country, as context
 │   ├── tor.py            Tor exit list, IP context
 │   ├── attack.py         ATT&CK catalog from local STIX data
 │   └── wazuh.py          Wazuh indexer, read-only
@@ -505,7 +521,6 @@ After changing a dependency in `pyproject.toml`, run `uv lock`.
 - Validate the connectors against a real Wazuh lab and a real URLhaus key
 - MD5 and SHA-1 indicators
 - Lab extension: web server and domain controller
-- Domain age, network owner and country as context
 - Rule R6: a known harmless service lowers the risk
 - Keyless vulnerability sources: CISA KEV, EPSS, NVD
 - Sources that need a key: ThreatFox, MalwareBazaar, AbuseIPDB, GreyNoise, and VirusTotal pivoting

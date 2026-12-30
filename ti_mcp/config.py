@@ -174,6 +174,22 @@ class TorSettings:
 
 
 @dataclass(frozen=True)
+class RDAPSettings:
+    enabled: bool = True
+    # IANA's lists of the registry responsible for each TLD and address block.
+    bootstrap_url: str = "https://data.iana.org/rdap"
+    timeout_seconds: float = 10.0
+
+    @classmethod
+    def from_env(cls) -> "RDAPSettings":
+        return cls(
+            enabled=_flag("RDAP_ENABLED", cls.enabled),
+            bootstrap_url=_https_url("RDAP_BOOTSTRAP_URL", cls.bootstrap_url),
+            timeout_seconds=_positive_float("RDAP_TIMEOUT_SECONDS", cls.timeout_seconds),
+        )
+
+
+@dataclass(frozen=True)
 class WazuhSettings:
     indexer_url: str | None = None
     username: str | None = None
@@ -203,6 +219,7 @@ class Settings:
     virustotal: VirusTotalSettings = field(default_factory=VirusTotalSettings)
     internetdb: InternetDBSettings = field(default_factory=InternetDBSettings)
     tor: TorSettings = field(default_factory=TorSettings)
+    rdap: RDAPSettings = field(default_factory=RDAPSettings)
     wazuh: WazuhSettings = field(default_factory=WazuhSettings)
     source_timeout_seconds: float = 15.0
     max_indicator_length: int = 2048
@@ -226,6 +243,7 @@ class Settings:
             virustotal=VirusTotalSettings.from_env(),
             internetdb=InternetDBSettings.from_env(),
             tor=TorSettings.from_env(),
+            rdap=RDAPSettings.from_env(),
             wazuh=WazuhSettings.from_env(),
             source_timeout_seconds=_positive_float(
                 "SOURCE_TIMEOUT_SECONDS", cls.source_timeout_seconds
