@@ -29,7 +29,7 @@ indicator directly.
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
 | VirusTotal connector | Mapping checked on live responses for a benign IP and the EICAR test file |
 | InternetDB and Tor exit list | Mapping checked on live responses |
-| RDAP registration data | Tested with mocks based on RFC 9083, not yet on live responses |
+| RDAP registration data | Mapping checked on live responses from Verisign, ARIN, RIPE and APNIC |
 | Wazuh connector and IOC extraction | Tested with mocks. The sighting, grouping and triage queries also ran on OpenSearch 2.19 with the Wazuh 4.9 template and sample alerts, not yet against a real Wazuh indexer |
 | Wazuh lab | Setup guide only, not yet validated on real VMs |
 
