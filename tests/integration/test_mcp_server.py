@@ -42,6 +42,7 @@ async def test_mcp_tool_is_discoverable_and_returns_structured_report():
         "find_ioc_sightings",
         "group_alerts",
         "triage_alerts",
+        "export_stix",
     }
     assert result.isError is False
     report = result.structuredContent["result"]

@@ -29,7 +29,17 @@ class ErrorCode(StrEnum):
     ALERT_NOT_FOUND = "ALERT_NOT_FOUND"
     TECHNIQUE_NOT_FOUND = "TECHNIQUE_NOT_FOUND"
     SOFTWARE_NOT_FOUND = "SOFTWARE_NOT_FOUND"
+    NOTHING_TO_EXPORT = "NOTHING_TO_EXPORT"
     INTERNAL_ERROR = "INTERNAL_ERROR"
+
+
+class TLPLevel(StrEnum):
+    """Traffic Light Protocol 1, the version that STIX 2.1 defines."""
+
+    WHITE = "white"
+    GREEN = "green"
+    AMBER = "amber"
+    RED = "red"
 
 
 class RiskLevel(StrEnum):
@@ -451,6 +461,18 @@ class TriageReport(BaseModel):
     retrieved_at: datetime
     alerts: list[TriageItem]
     summary: str
+    limits: list[str]
+
+
+class StixExport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    tlp: TLPLevel
+    indicators: list[Indicator]
+    skipped: int = Field(ge=0)
+    not_analyzed: int = Field(ge=0)
+    techniques: list[str]
     limits: list[str]
 
 
