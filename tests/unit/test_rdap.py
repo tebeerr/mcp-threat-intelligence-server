@@ -116,6 +116,29 @@ async def test_address_uses_the_most_specific_registry_and_maps_the_owner():
     )
 
 
+def registrant(handle, name, kind):
+    return {"handle": handle, "roles": ["registrant"], "vcardArray": [
+        "vcard", [["fn", {}, "text", name], ["kind", {}, "text", kind]]
+    ]}
+
+
+@pytest.mark.parametrize(
+    ("entities", "owner"),
+    [
+        # Order seen in a live RIPE answer: the maintainer account comes first.
+        ([registrant("A10-MNT", "A10-MNT", "individual"),
+          registrant("ORG-A10", "Artikel10 e.V.", "org")], "Artikel10 e.V."),
+        ([registrant("P1", "Jane Doe", "individual"),
+          registrant("ORG-1", "Example Ltd", "org")], "Example Ltd"),
+        ([registrant("P1", "Jane Doe", "individual")], "Jane Doe"),
+        ([registrant("A10-MNT", "A10-MNT", "individual")], None),
+    ],
+)
+async def test_owner_is_the_organization_not_a_maintainer_account(entities, owner):
+    registry = Registry(httpx.Response(200, json={"entities": entities}))
+    assert (await registry.lookup("198.51.100.23")).facts.network_owner == owner
+
+
 @pytest.mark.parametrize(
     "address",
     [

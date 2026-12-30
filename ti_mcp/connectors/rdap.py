@@ -233,7 +233,12 @@ def _event_date(payload: dict[str, Any], action: str) -> datetime | None:
 
 
 def _registrant(payload: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Name and country of the network's holder, from its jCard (RFC 7095)."""
+    """Name and country of the network's holder, from its jCard (RFC 7095).
+
+    RIPE also lists the accounts that may edit the record as registrants, named by
+    their own handle: an organization wins, and a bare handle is never an owner.
+    """
+    fallback: tuple[str | None, str | None] = (None, None)
     for entity in _dicts(payload.get("entities")):
         roles = entity.get("roles")
         card = entity.get("vcardArray")
@@ -241,17 +246,23 @@ def _registrant(payload: dict[str, Any]) -> tuple[str | None, str | None]:
             continue
         if not isinstance(card, list) or len(card) != 2 or not isinstance(card[1], list):
             continue
-        name = country = None
+        name = country = kind = None
         for field in card[1]:
             if not isinstance(field, list) or len(field) < 4:
                 continue
             if field[0] == "fn":
                 name = _text(field[3])
+            elif field[0] == "kind":
+                kind = field[3]
             elif field[0] == "adr":
                 country = _address_country(field)
-        if name:
+        if name is None or name == entity.get("handle"):
+            continue
+        if kind == "org":
             return name, country
-    return None, None
+        if fallback[0] is None:
+            fallback = name, country
+    return fallback
 
 
 def _address_country(field: list[Any]) -> str | None:
