@@ -267,6 +267,8 @@ class AttackTechnique(BaseModel):
     deprecated: bool = False
     revoked: bool = False
     source: str = "mitre_attack_stix"
+    stix_id: str | None = None
+    data_created: datetime | None = None
     data_modified: datetime | None = None
     retrieved_at: datetime
 

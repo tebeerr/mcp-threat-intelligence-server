@@ -90,16 +90,7 @@ def build_bundle(
             },
         ]
     for technique in techniques:
-        reference = {"source_name": "mitre-attack", "external_id": technique.id}
-        if technique.url:
-            reference["url"] = technique.url
-        content.append({
-            "type": "attack-pattern",
-            "id": _new_id("attack-pattern"),
-            **common,
-            "name": technique.name,
-            "external_references": [reference],
-        })
+        content.append(_attack_pattern(technique, common))
     grouping = {
         "type": "grouping",
         "id": _new_id("grouping"),
@@ -167,6 +158,31 @@ def _observable(indicator: Indicator, tlp: TLPLevel) -> dict[str, Any]:
     }
 
 
+def _attack_pattern(technique: AttackTechnique, common: dict[str, Any]) -> dict[str, Any]:
+    """MITRE's own id and dates, so that importing twice does not create copies.
+
+    That object is public and belongs to MITRE: it gets neither our identity nor the TLP.
+    """
+    reference = {"source_name": "mitre-attack", "external_id": technique.id}
+    if technique.url:
+        reference["url"] = technique.url
+    if technique.stix_id and technique.data_created and technique.data_modified:
+        identity = {
+            "spec_version": "2.1",
+            "id": technique.stix_id,
+            "created": _timestamp(technique.data_created),
+            "modified": _timestamp(technique.data_modified),
+        }
+    else:
+        identity = {**common, "id": _new_id("attack-pattern")}
+    return {
+        "type": "attack-pattern",
+        **identity,
+        "name": technique.name,
+        "external_references": [reference],
+    }
+
+
 def _stix_value(indicator: Indicator) -> str:
     """STIX accepts RFC 3986 URLs only, so other characters are percent-encoded."""
     if indicator.type != IndicatorType.URL:
@@ -200,7 +216,7 @@ def _references(report: Report) -> list[dict[str, str]]:
             continue
         reference = {"source_name": source.name}
         if source.source_reference:
-            is_url = source.source_reference.startswith("https://")
+            is_url = source.source_reference.startswith(("https://", "http://"))
             reference["url" if is_url else "external_id"] = source.source_reference
         else:
             reference["description"] = "Reports the indicator as malicious"

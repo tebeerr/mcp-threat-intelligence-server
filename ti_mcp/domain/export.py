@@ -41,7 +41,7 @@ class ExportService:
             not_analyzed = alert.not_analyzed
         else:
             raise IndicatorValidationError(
-                "INVALID_INPUT", "Give either value or alert_id, not both"
+                "INVALID_INPUT", "Give exactly one of value or alert_id"
             )
 
         exported: list[Report] = [r for r in reports if r.risk.level in EXPORTED_LEVELS]

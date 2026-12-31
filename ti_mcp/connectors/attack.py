@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any
 
 from ti_mcp.domain.errors import ServiceError
@@ -16,6 +17,7 @@ from ti_mcp.domain.timestamps import parse_timestamp
 logger = logging.getLogger(__name__)
 
 _DESCRIPTION_LIMIT = 1500
+_TECHNIQUE_STIX_ID = re.compile(r"attack-pattern--[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,7 @@ def _to_technique(item: object, downloaded_at: datetime) -> AttackTechnique | No
     reference = _mitre_reference(item)
     if reference is None:
         return None
+    stix_id = item.get("id")
     return AttackTechnique(
         id=reference["external_id"],
         name=str(item.get("name", "")),
@@ -162,6 +165,12 @@ def _to_technique(item: object, downloaded_at: datetime) -> AttackTechnique | No
         url=reference.get("url") if isinstance(reference.get("url"), str) else None,
         deprecated=item.get("x_mitre_deprecated") is True,
         revoked=item.get("revoked") is True,
+        stix_id=(
+            stix_id
+            if isinstance(stix_id, str) and _TECHNIQUE_STIX_ID.fullmatch(stix_id)
+            else None
+        ),
+        data_created=parse_timestamp(item.get("created")),
         data_modified=parse_timestamp(item.get("modified")),
         retrieved_at=downloaded_at,
     )

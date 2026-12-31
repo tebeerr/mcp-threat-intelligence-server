@@ -13,7 +13,7 @@ from ti_mcp.domain.alerts import AlertAnalysisService
 from ti_mcp.domain.analysis import AnalysisService
 from ti_mcp.domain.errors import ServiceError
 from ti_mcp.domain.export import ExportService
-from ti_mcp.domain.models import FeedbackKind, Indicator, IndicatorType, TLPLevel
+from ti_mcp.domain.models import AttackTechnique, FeedbackKind, Indicator, IndicatorType, TLPLevel
 from ti_mcp.domain.stix import build_bundle
 from ti_mcp.domain.validation import IndicatorValidationError
 from ti_mcp.server import create_server
@@ -53,6 +53,10 @@ async def test_alert_export_keeps_reported_iocs_and_drops_alert_text(tmp_path):
     assert indicator["confidence"] == 25
     [technique] = by_type(bundle, "attack-pattern")
     assert technique["external_references"][0]["external_id"] == "T1059.001"
+    published = STIX_BUNDLE["objects"][0]
+    for key in ("id", "created", "modified"):
+        assert technique[key] == published[key]
+    assert not {"created_by_ref", "object_marking_refs"} & technique.keys()
     [marking] = by_type(bundle, "marking-definition")
     assert indicator["object_marking_refs"] == [marking["id"]]
     for private in ("host-001", "secret project name", "198.51.100.99"):
@@ -92,6 +96,29 @@ async def test_observable_id_is_stable_and_follows_the_specification():
     }
     # Value computed by the official `stix2` library for the same address.
     assert ids == {"ipv4-addr--28bb3599-77cd-5a82-a950-b5bc3caf07c4"}
+
+
+async def test_technique_without_a_published_id_gets_a_new_one():
+    report = await AnalysisService([Source()]).analyze("bad.example")
+    now = datetime.now(timezone.utc)
+    technique = AttackTechnique(id="T1", name="x", description="", retrieved_at=now)
+    [pattern] = by_type(build_bundle([report], [technique], TLPLevel.RED, now), "attack-pattern")
+
+    assert pattern["id"].startswith("attack-pattern--")
+    assert pattern["created"] == pattern["modified"]
+
+
+@pytest.mark.parametrize(
+    ("reference", "key"),
+    [("http://ref.example/1", "url"), ("https://ref.example/1", "url"), ("pulse-1", "external_id")],
+)
+async def test_source_links_are_exported_as_urls(reference, key):
+    report = await AnalysisService([Source()]).analyze("bad.example")
+    source = report.sources[0].model_copy(update={"source_reference": reference})
+    report = report.model_copy(update={"sources": [source]})
+    bundle = build_bundle([report], [], TLPLevel.RED, datetime.now(timezone.utc))
+
+    assert by_type(bundle, "indicator")[0]["external_references"][0][key] == reference
 
 
 async def test_false_positive_is_not_exported(tmp_path):

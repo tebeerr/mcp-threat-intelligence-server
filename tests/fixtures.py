@@ -38,6 +38,8 @@ STIX_BUNDLE = {
     "objects": [
         {
             "type": "attack-pattern",
+            "id": "attack-pattern--970a3432-3237-47ad-bcca-7d8cbb217736",
+            "created": "2020-03-09T13:48:55.078Z",
             "name": "PowerShell",
             "description": "Adversaries may abuse PowerShell.",
             "modified": "2025-04-15T19:58:00.000Z",
