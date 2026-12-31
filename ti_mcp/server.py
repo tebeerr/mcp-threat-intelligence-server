@@ -21,6 +21,7 @@ from ti_mcp.connectors.wazuh import WazuhIndexerConnector
 from ti_mcp.domain.alerts import AlertAnalysisService
 from ti_mcp.domain.analysis import IP_TYPES, AnalysisService, ContextSource
 from ti_mcp.domain.errors import ServiceError
+from ti_mcp.domain.export import ExportService
 from ti_mcp.domain.hunting import AlertCorrelationService
 from ti_mcp.domain.models import (
     AlertList,
@@ -36,6 +37,8 @@ from ti_mcp.domain.models import (
     LookupResult,
     Report,
     SightingReport,
+    StixExport,
+    TLPLevel,
     ToolErrorDetail,
     ToolErrorResponse,
     TriageReport,
@@ -47,6 +50,7 @@ from ti_mcp.domain.validation import (
     validate_technique_id,
 )
 from ti_mcp.storage.cache import CachedConnector, SQLiteCache
+from ti_mcp.storage.exports import ExportFolder
 from ti_mcp.storage.feedback import SQLiteFeedback
 from ti_mcp.storage.history import SQLiteHistory
 
@@ -76,6 +80,7 @@ def create_server(
     catalog: TechniqueCatalog | None = None,
     http_client: httpx.AsyncClient | None = None,
     hunting: AlertCorrelationService | None = None,
+    exports: ExportService | None = None,
 ) -> FastMCP:
     """Declare the tools. `http_client`, when given, is closed when the server stops."""
 
@@ -231,6 +236,21 @@ def create_server(
             return _error(ErrorCode.SOURCE_UNAVAILABLE, "Wazuh alerts are not configured")
         return await _guarded(alerts.triage(since_hours, top_n, min_level))
 
+    @server.tool()
+    async def export_stix(
+        value: str | None = None,
+        alert_id: str | None = None,
+        tlp: TLPLevel = TLPLevel.AMBER,
+    ) -> StixExport | ToolErrorResponse:
+        """Save the medium and high risk IOCs of one value or one alert as a STIX 2.1 file.
+
+        The file stays on this machine and nothing is sent: the analyst reviews and shares it.
+        MISP and TheHive can import it. `tlp` states how far the file may be shared.
+        """
+        if exports is None:
+            return _error(ErrorCode.SOURCE_UNAVAILABLE, "Exports are not configured")
+        return await _guarded(exports.export_stix(value, alert_id, tlp))
+
     return server
 
 
@@ -319,7 +339,8 @@ def main() -> None:
         internal_domains=settings.internal_domains,
         critical_agents=settings.critical_agents,
     )
-    create_server(service, alerts, catalog, client, hunting).run(transport="stdio")
+    exports = ExportService(service, ExportFolder(settings.export_dir), alerts)
+    create_server(service, alerts, catalog, client, hunting, exports).run(transport="stdio")
 
 
 if __name__ == "__main__":

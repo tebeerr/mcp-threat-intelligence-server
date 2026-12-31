@@ -23,7 +23,7 @@ indicator directly.
 
 | Component | Status |
 | --- | --- |
-| MCP server and the 13 tools | Run over stdio |
+| MCP server and the 14 tools | Run over stdio |
 | ATT&CK sync and lookups | Run against the real MITRE bundle |
 | OTX connector | Mapping checked on live responses for benign indicators |
 | URLhaus connector | Tested with mocks based on the API documentation, not yet with a real key |
@@ -41,7 +41,7 @@ flowchart TD
     claude <-->|MCP over stdio| protocol
 
     subgraph server [ti-mcp: local Python process]
-        protocol[Protocol layer<br/>server.py: 13 tools, structured errors]
+        protocol[Protocol layer<br/>server.py: 14 tools, structured errors]
         protocol --> domain[Domain layer<br/>validation, extraction, orchestration,<br/>correlation, risk, report]
         domain --> connectors[Connectors]
         connectors --> cache[(SQLite cache)]
@@ -73,7 +73,7 @@ flowchart TD
 | Protocol | `ti_mcp/server.py` | Declares the tools and turns every failure into a structured error |
 | Domain | `ti_mcp/domain/` | Business logic, independent of MCP and testable on its own |
 | Connectors | `ti_mcp/connectors/` | One adapter per external system, with sanitized errors |
-| Storage | `ti_mcp/storage/` | SQLite cache with a TTL, the history of past verdicts, and analyst feedback |
+| Storage | `ti_mcp/storage/` | SQLite cache with a TTL, the history of past verdicts, analyst feedback, and export files |
 
 ### Alert analysis flow
 
@@ -109,6 +109,7 @@ What happens when Claude calls `analyze_alert`:
 | `find_ioc_sightings` | `value`, `since_hours` (1-720, default 168) | Wazuh alerts that contain an IOC, counted per agent |
 | `group_alerts` | `since_hours` (1-720, default 24), `window_minutes` (1-1440, default 60), `min_level` (0-16, default 3) | Recent alerts grouped into incidents |
 | `triage_alerts` | `since_hours` (1-720, default 24), `top_n` (1-10, default 5), `min_level` (0-16, default 7) | The most severe recent alerts, analyzed and ranked by risk |
+| `export_stix` | `value` or `alert_id`, `tlp` (`white`, `green`, `amber`, `red`, default `amber`) | STIX 2.1 file with the medium and high risk IOCs, saved locally |
 
 Supported IOC types: IPv4, IPv6, domain, HTTP(S) URL and SHA-256.
 
@@ -205,6 +206,7 @@ Messages never include provider responses or exception text.
 | `ALERT_NOT_FOUND` | No Wazuh alert has this id |
 | `TECHNIQUE_NOT_FOUND` | No ATT&CK technique has this id |
 | `SOFTWARE_NOT_FOUND` | No ATT&CK malware or tool has this name, alias or id |
+| `NOTHING_TO_EXPORT` | No IOC has a medium or high risk |
 | `INTERNAL_ERROR` | Unexpected failure, with details only in the server logs |
 
 ## Risk model
@@ -286,6 +288,16 @@ review only runs in an interactive terminal, so do not give an AI agent a termin
 - An entry covers exactly one value: a domain does not include its subdomains or URLs.
 - Entries do not expire. Remove an allowlisted IP address when its owner changes.
 - If the feedback file cannot be read, analyses run without it, so a failure never lowers a risk.
+
+### STIX export
+
+`export_stix` analyzes one IOC or one alert and saves a STIX 2.1 file in `EXPORT_DIR`. The server sends it
+nowhere: you review it, then import it into a tool that reads STIX 2.1, such as MISP.
+
+- Only IOCs with a `medium` or `high` risk are exported, so other tools do not learn to block harmless ones.
+- The file holds IOCs, the sources that report them, the score as `confidence`, and the ATT&CK techniques of
+  the alert. Agent names, rule descriptions and raw logs are left out.
+- A URL typed by hand is exported as typed, query string included. Check it for tokens before sharing.
 
 ### Local history
 
@@ -427,6 +439,7 @@ Settings are read from the process environment, then from `.env`. The process en
 | `HISTORY_ENABLED` | `true` | Keep a local history of past verdicts |
 | `HISTORY_DB_PATH` | `<data dir>/history.sqlite3` | History database path |
 | `FEEDBACK_DB_PATH` | `<data dir>/feedback.sqlite3` | Analyst feedback database path |
+| `EXPORT_DIR` | `<data dir>/exports` | Folder for STIX files |
 | `TI_MCP_DATA_DIR` | `~/.ti-mcp` | Folder for the cache, history, feedback and ATT&CK bundle |
 | `CACHE_DB_PATH` | `<data dir>/cache.sqlite3` | Cache database path |
 | `CACHE_TTL_SECONDS` | `3600` | Cache lifetime; `0` disables the cache |
@@ -457,6 +470,8 @@ ti_mcp/
 │   ├── extraction.py     IOC extraction from Wazuh alerts
 │   ├── analysis.py       Parallel source lookups and per-IOC reports
 │   ├── alerts.py         Alert listing, alert-level analysis and triage
+│   ├── export.py         Selection of the IOCs to export
+│   ├── stix.py           STIX 2.1 bundle
 │   ├── feedback.py       Effect of confirmed feedback on the evidence
 │   ├── hunting.py        IOC sightings and alert grouping
 │   ├── incidents.py      Rules that link alerts into incidents
@@ -477,7 +492,8 @@ ti_mcp/
 └── storage/
     ├── cache.py          SQLite TTL cache and caching connector
     ├── history.py        SQLite history of past verdicts
-    └── feedback.py       SQLite store of analyst decisions
+    ├── feedback.py       SQLite store of analyst decisions
+    └── exports.py        Export files
 tests/
 ├── unit/                 One module at a time
 ├── integration/          Full flows through an in-memory MCP session
@@ -524,6 +540,6 @@ After changing a dependency in `pyproject.toml`, run `uv lock`.
 - Rule R6: a known harmless service lowers the risk
 - Keyless vulnerability sources: CISA KEV, EPSS, NVD
 - Sources that need a key: ThreatFox, MalwareBazaar, AbuseIPDB, GreyNoise, and VirusTotal pivoting
-- Export to STIX 2.1, MISP or TheHive, approved by a human
+- Direct export to a MISP or TheHive server, approved by a human
 - PostgreSQL storage, and an authenticated HTTP transport if needed
 - SOC integration, with actions validated by a human

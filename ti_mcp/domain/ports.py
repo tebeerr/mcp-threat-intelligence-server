@@ -1,5 +1,6 @@
 """Interfaces the domain needs; connectors implement them."""
 
+from datetime import datetime
 from typing import Any, Protocol
 
 from ti_mcp.domain.models import (
@@ -74,3 +75,9 @@ class FeedbackStore(Protocol):
     def all(self) -> list[Feedback]: ...
 
     def active(self, indicator: Indicator) -> list[Feedback]: ...
+
+
+class ExportWriter(Protocol):
+    def write(self, content: dict[str, Any], now: datetime) -> str:
+        """Store the content in a new file and return its path."""
+        ...
